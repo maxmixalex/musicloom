@@ -30,6 +30,8 @@ internal static class AppDiagnostics
     public static void Initialize()
     {
         Directory.CreateDirectory(LogDirectory);
+        if (IsolatedMcpSmoke)
+            File.WriteAllText(Environment.GetEnvironmentVariable("MUSICLOOM_MATCH_SMOKE_MARKER") + ".profile", DataDirectory);
         RotateIfNeeded();
         Log("MusicLoom started.");
     }

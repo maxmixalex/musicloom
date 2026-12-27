@@ -8621,7 +8621,7 @@ public sealed partial class MainWindow : Window
 
     private bool _settingsSavePending;
 
-    private void ScheduleSettingsSave()
+    private void ScheduleSettingsSave(bool immediately = false)
     {
         if (_loadingSettings)
         {
@@ -8639,19 +8639,16 @@ public sealed partial class MainWindow : Window
             cts;
         _settingsSavePending = true;
 
-        _ = SaveSettingsAfterDelayAsync(
-            cts.Token);
+        _ = SaveSettingsAfterDelayAsync(cts.Token, immediately);
     }
 
     private async Task
         SaveSettingsAfterDelayAsync(
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken, bool immediately)
     {
         try
         {
-            await Task.Delay(
-                450,
-                cancellationToken);
+            if (!immediately) await Task.Delay(450, cancellationToken);
 
             MusicLoomSettings settings =
                 BuildSettingsFromForm();

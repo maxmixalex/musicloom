@@ -38,6 +38,10 @@ A second goal is more important than microbenchmarks: after an initial successfu
 - `MusicLoom.Tests` — golden/regression harness
 - `MusicLoom.FormatCorpus` — pinned real-container lyric mutation corpus (FLAC/Ogg/Opus/M4A)
 
+## Local MCP server
+
+Open **Settings → MCP** to enable authenticated Streamable HTTP on the local machine. The service is off by default. Configure tool permissions in your client before allowing changes. See the [Bridge setup and tool permissions guide (中文)](docs/mcp.md).
+
 ## Dry-run scanning
 
 MusicLoom currently scans the same seven formats as the Python tool:

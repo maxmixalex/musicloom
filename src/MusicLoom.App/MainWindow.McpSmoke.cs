@@ -2,6 +2,7 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using System.Text;
 using System.Text.Json.Nodes;
 using MusicLoom.Core.Configuration;
+using MusicLoom.LyricsProviders;
 
 namespace MusicLoom.App;
 
@@ -24,6 +25,8 @@ public sealed partial class MainWindow
             wav.Write("data"u8); wav.Write(16000); wav.Write(new byte[16000]);
         }
         byte[] original = await File.ReadAllBytesAsync(song);
+        string second = Path.Combine(source, "another.wav");
+        File.Copy(song, second);
         File.Copy(cover, Path.Combine(source, "Cover.png"));
         check(_mcp is null && !McpToggle.IsOn, "MCP: starts off");
         _settings = new MusicLoomSettings
@@ -75,12 +78,31 @@ public sealed partial class MainWindow
             }
             await Job("scan_library");
             var list = await Call("list_tracks");
-            string id = list["items"]![0]!["id"]!.ToString();
+            string id = list["items"]!.AsArray().Single(row =>
+                row!["file"]!.ToString().EndsWith("silent.wav", StringComparison.Ordinal))!["id"]!.ToString();
+            JsonArray Both() => new(list["items"]!.AsArray()
+                .Select(x => x!["id"]!.DeepClone()).ToArray());
+            check(Both().Count == 2 && (await Call("sync_preview"))["copyAudio"]!.GetValue<int>() == 2,
+                "MCP: preview counts both tracks without writing");
+            check((await Call("update_sync_settings", new() { ["concurrency"] = 3 }))["concurrency"]!.GetValue<int>() == 3,
+                "MCP: matching setting updated without disabling the listener");
             for (int i = 0; i < 40 && _allLibraryItems[0].Artwork is null; i++) await Task.Delay(50);
             check(_allLibraryItems[0].Artwork is BitmapImage, "Library: realized thumbnail decoded through WinUI");
             const string test = "[00:00.100]test";
             await Call("set_lyrics", new() { ["trackId"] = id, ["lrc"] = test });
             await Call("set_lyrics_offset", new() { ["trackIds"] = new JsonArray(id), ["milliseconds"] = 250 });
+            var providers = new SqliteProviderMatchStore(DatabasePath);
+            foreach (string item in new[] { song, second })
+                await providers.SaveMatchAsync(item,
+                    new CloudLyricsCandidate(CloudLyricsSource.QqMusic, "offline", "other", "test", "group", 1000), false);
+            var confirmed = await Call("confirm_match", new() { ["trackIds"] = Both(), ["provider"] = "qq" });
+            check(confirmed["changed"]!.GetValue<int>() == 2
+                && (await providers.GetAsync(song, CloudLyricsSource.QqMusic))?.Confirmed == true,
+                "MCP: batch confirmation persisted");
+            var cleared = await Call("clear_match", new() { ["trackIds"] = Both(), ["provider"] = "qq" });
+            check(cleared["changed"]!.GetValue<int>() == 2
+                && (await providers.GetAsync(second, CloudLyricsSource.QqMusic))?.Suppressed == true,
+                "MCP: batch suppression persisted independently");
             var doc = await Call("get_lyrics", new() { ["trackId"] = id });
             check(doc["lrc"]!.ToString() == test && doc["offsetMilliseconds"]!.GetValue<int>() == 250
                 && !Directory.EnumerateFiles(target, "*", SearchOption.AllDirectories).Any(), "MCP: edits are staged until sync");
@@ -88,11 +110,22 @@ public sealed partial class MainWindow
             string sidecar = Directory.EnumerateFiles(target, "*.lrc", SearchOption.AllDirectories).Single();
             check((await File.ReadAllTextAsync(sidecar)).Contains("[00:00.350]", StringComparison.Ordinal)
                 && (await File.ReadAllBytesAsync(song)).SequenceEqual(original), "MCP: sync applied offset, preserved source bytes");
+            await Call("clear_lyrics", new() { ["trackIds"] = Both() });
+            var empty = await Call("get_lyrics", new() { ["trackId"] = id });
+            check(empty["origin"]!.ToString() == "ManualEmpty" && File.Exists(sidecar),
+                "MCP: clearing library lyrics leaves the destination untouched until sync");
+            for (int i = 0; i < 80 && _libraryFacetLoading; i++) await Task.Delay(25);
+            var status = await Call("library_status");
+            await Call("clear_database", new() { ["viewId"] = status["viewId"]!.ToString(), ["confirmation"] = "CLEAR" });
+            check(_allLibraryItems.Count == 0 && File.Exists(song) && File.Exists(sidecar) && File.Exists(ConfigPath),
+                "MCP: isolated database reset preserved songs, outputs and settings");
             await ConfigureMcpAsync(rotate: true);
             using var invalid = await local.GetAsync("");
             check(invalid.StatusCode == System.Net.HttpStatusCode.Unauthorized, "MCP: previous token rejected after rotation");
         }
         finally { McpToggle.IsOn = false; }
         check(_mcp is null, "MCP: switching off stops listener immediately");
+        for (int i = 0; i < 40 && _settingsSavePending; i++) await Task.Delay(25);
+        check(!(await TomlSettingsStore.LoadAsync(ConfigPath)).Ui.McpEnabled, "MCP: disabled state persists on disk");
     }
 }

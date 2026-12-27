@@ -32,7 +32,7 @@ public sealed partial class MainWindow
 
     private async Task<JsonObject> InvokeMcpAsync(McpCall call, CancellationToken ct)
     {
-        bool busy = _busy || _mcpRunning || _mcpWriting || _lyricsEditInProgress;
+        bool busy = _busy || _mcpRunning || _mcpWriting || _lyricsEditInProgress || _settingsSavePending;
         if (call.Name == "library_status")
             return new()
             {
@@ -121,6 +121,7 @@ public sealed partial class MainWindow
             if (call.Name == "update_sync_settings") return await UpdateMcpSettingsAsync(call, settings, ct);
             if (call.Name == "clear_database")
             {
+                if (_libraryFacetLoading) throw new McpProblem("Wait for the library index to finish refreshing.");
                 await ResetLibraryDatabaseAsync();
                 _mcpSearch = new();
                 return new() { ["cleared"] = true, ["viewId"] = _mcpViewId };

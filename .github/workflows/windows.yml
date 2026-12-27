@@ -214,9 +214,10 @@ jobs:
             $karaokeMarker = Join-Path $PWD "artifacts/$safeLabel.karaoke-ok"
             $matchMarker = Join-Path $PWD "artifacts/$safeLabel.match-ui.ok"
             $matchError = "$matchMarker.failed"
+            $profileMarker = "$matchMarker.profile"
             $trace = Join-Path $PWD "artifacts/$safeLabel.startup.log"
             $karaokeError = "$karaokeMarker.failed"
-            Remove-Item $marker, $waveMarker, $karaokeMarker, $karaokeError, $matchMarker, $matchError, $trace -Force -ErrorAction SilentlyContinue
+            Remove-Item $marker, $waveMarker, $karaokeMarker, $karaokeError, $matchMarker, $matchError, $profileMarker, $trace -Force -ErrorAction SilentlyContinue
 
             $env:MUSICLOOM_SMOKE_MARKER = $marker
             $env:MUSICLOOM_WAVEFORM_SMOKE_MARKER = $waveMarker
@@ -282,8 +283,9 @@ jobs:
                 Write-Host "=== $Label startup trace: no trace file ==="
               }
 
+              $dataDirectory = if (Test-Path $profileMarker) { (Get-Content $profileMarker -Raw).Trim() }
               if ($failure) {
-                $diagnostic = Join-Path $env:LOCALAPPDATA "MusicLoom/logs/musicloom.log"
+                $diagnostic = if ($dataDirectory) { Join-Path $dataDirectory "logs/musicloom.log" } else { $trace }
                 if (Test-Path $diagnostic) {
                   Write-Host "=== Recent MusicLoom diagnostics ==="
                   Get-Content $diagnostic -Tail 80 | ForEach-Object { Write-Host $_ }
@@ -305,6 +307,17 @@ jobs:
                 return $false
               }
 
+              if (-not $dataDirectory) { throw "Missing isolated profile for $Label." }
+              $runtimeIcon = Join-Path $dataDirectory "MusicLoom.ico"
+              if (-not (Test-Path $runtimeIcon)) {
+                throw "MusicLoom did not materialize its AppWindow icon at runtime."
+              }
+              $runtimeIconInfo = Get-Item $runtimeIcon
+              if ($runtimeIconInfo.Length -lt 1024) {
+                throw "Runtime AppWindow icon is unexpectedly small or invalid."
+              }
+              Write-Host "Runtime AppWindow icon materialized: $($runtimeIconInfo.FullName) ($($runtimeIconInfo.Length) bytes)"
+
               Write-Host "=== $Label activated; waveform, karaoke and matching UI verified ==="
               Get-Content $marker | ForEach-Object { Write-Host $_ }
               Get-Content $waveMarker | ForEach-Object { Write-Host $_ }
@@ -319,6 +332,7 @@ jobs:
               Remove-Item Env:MUSICLOOM_SMOKE_MARKER -ErrorAction SilentlyContinue
               Remove-Item Env:MUSICLOOM_WAVEFORM_SMOKE_MARKER -ErrorAction SilentlyContinue
               Remove-Item Env:MUSICLOOM_KARAOKE_SMOKE_MARKER -ErrorAction SilentlyContinue
+              Remove-Item Env:MUSICLOOM_MCP_SMOKE -ErrorAction SilentlyContinue
               Remove-Item Env:MUSICLOOM_MATCH_SMOKE_MARKER -ErrorAction SilentlyContinue
               Remove-Item Env:MUSICLOOM_STARTUP_TRACE -ErrorAction SilentlyContinue
             }
@@ -333,16 +347,6 @@ jobs:
           if (-not $buildOk -or -not $publishOk) {
             throw "WinUI launch smoke test failed."
           }
-
-          $runtimeIcon = Join-Path $env:LOCALAPPDATA "MusicLoom\MusicLoom.ico"
-          if (-not (Test-Path $runtimeIcon)) {
-            throw "MusicLoom did not materialize its AppWindow icon at runtime."
-          }
-          $runtimeIconInfo = Get-Item $runtimeIcon
-          if ($runtimeIconInfo.Length -lt 1024) {
-            throw "Runtime AppWindow icon is unexpectedly small or invalid."
-          }
-          Write-Host "Runtime AppWindow icon materialized: $($runtimeIconInfo.FullName) ($($runtimeIconInfo.Length) bytes)"
 
       - name: Upload matching behavior and screenshot proof
         # Retain screenshots even when a visual assertion fails. They are

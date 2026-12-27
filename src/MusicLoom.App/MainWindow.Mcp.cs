@@ -29,7 +29,7 @@ public sealed partial class MainWindow
             "For trusted clients only. The token grants all tools, including sync and database reset. Set tool permissions in Bridge.",
             "令牌可调用全部工具，包括同步和清空数据库。请仅交给可信客户端，并在 Bridge 中按工具配置权限。");
         McpCopyUrl.Content = L("Copy URL", "复制地址");
-        McpCopyToken.Content = L("Copy token", "复制令牌");
+        McpCopyToken.Content = L("Copy auth", "复制认证值");
         McpRotate.Content = L("Rotate", "重置令牌");
         McpButtons.Visibility = McpToggle.IsOn ? Visibility.Visible : Visibility.Collapsed;
         bool active = _mcp?.Running == true;
@@ -44,7 +44,7 @@ public sealed partial class MainWindow
         if (_loadingSettings) return;
         if (!McpToggle.IsOn) StopMcp();
         UpdateMcpLabels();
-        ScheduleSettingsSave();
+        ScheduleSettingsSave(immediately: true);
     }
 
     private void StopMcp()
@@ -140,14 +140,14 @@ public sealed partial class MainWindow
         try
         {
             DataPackage data = new();
-            data.SetText(token);
+            data.SetText("Bearer " + token);
             var options = new ClipboardContentOptions { IsAllowedInHistory = false, IsRoamable = false };
             await ClipboardAccessRetry.RunAsync(() =>
             {
                 if (!Clipboard.SetContentWithOptions(data, options))
                     throw new InvalidOperationException("Clipboard unavailable.");
             });
-            McpStatus.Text = L("Bearer token copied.", "已复制 Bearer 令牌。");
+            McpStatus.Text = L("Authorization copied.", "已复制认证值，可粘贴到 Authorization。");
         }
         catch (Exception) { McpStatus.Text = L("Copy failed. Try again.", "复制失败，请重试。"); }
     }
