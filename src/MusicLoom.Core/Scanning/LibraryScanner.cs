@@ -98,6 +98,22 @@ public sealed class LibraryScanner
 
             FileInfo source = new(sourcePath);
             state.Tracks.TryGetValue(sourcePath, out TrackState? trackState);
+            if (!source.Exists)
+            {
+                entries.Add(new PlanEntry(sourcePath, null, PlanEntryStatus.Error, Detail: "Source is unavailable."));
+                continue;
+            }
+
+            void AddTrack(PlanEntry item)
+            {
+                destinationFiles.TryGetValue(item.DestinationPath!, out FileInfo? target);
+                if (target?.Exists != true) target = null;
+                entries.Add(item with
+                {
+                    ObservedAudio = new AudioObservation(source.Length, source.LastWriteTimeUtc.Ticks,
+                        target?.Length, target?.LastWriteTimeUtc.Ticks),
+                });
+            }
 
             bool sourceVersionUnchanged = false;
             bool quickHashNeedsCapture = false;
@@ -224,7 +240,7 @@ public sealed class LibraryScanner
                     && enrichmentFresh
                     && !quickHashNeedsCapture)
                 {
-                    entries.Add(new PlanEntry(
+                    AddTrack(new PlanEntry(
                         sourcePath,
                         destinationPath,
                         PlanEntryStatus.Unchanged,
@@ -244,7 +260,7 @@ public sealed class LibraryScanner
                                     ? "Enrichment retry is due."
                                     : "Capturing source quick hash.";
 
-                entries.Add(new PlanEntry(
+                AddTrack(new PlanEntry(
                     sourcePath,
                     destinationPath,
                     PlanEntryStatus.Modified,
@@ -312,7 +328,7 @@ public sealed class LibraryScanner
                         ProcessedAt = effectiveNow,
                     };
 
-                    entries.Add(new PlanEntry(
+                    AddTrack(new PlanEntry(
                         sourcePath,
                         destinationPath,
                         PlanEntryStatus.Unchanged,
@@ -375,7 +391,7 @@ public sealed class LibraryScanner
                                             ? "Enrichment retry is due."
                                             : "Refreshing metadata state.";
 
-                entries.Add(new PlanEntry(
+                AddTrack(new PlanEntry(
                     sourcePath,
                     destinationPath,
                     status,
@@ -426,7 +442,7 @@ public sealed class LibraryScanner
                     || !destinationExists
                     || !destinationVersionMatches;
 
-                entries.Add(new PlanEntry(
+                AddTrack(new PlanEntry(
                     sourcePath,
                     destinationPath,
                     trackState is null

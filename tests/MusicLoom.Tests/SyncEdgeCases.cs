@@ -8,6 +8,148 @@ using MusicLoom.Core.Synchronization;
 
 internal static class SyncEdgeCases
 {
+    public static void LyricsHeaders() => Run(async library =>
+    {
+        string db = Path.Combine(library.Root, "index.db");
+        var cache = new SqliteLyricsCache(db);
+        string?[] values = [null, "", " \t\r\n\u00a0\u3000", "\u2028\u2005", "\u3000A", "[00:01.000]a", "🎵"];
+        for (int i = 0; i < values.Length; i++)
+        {
+            await cache.SaveLibraryAsync(new LibraryLyricsRecord(library.Track + i,
+                LibraryLyricsOrigin.Sidecar, values[i], null, "probe", DateTimeOffset.UnixEpoch));
+        }
+        using (var connection = new SqliteConnection($"Data Source={db};Pooling=False"))
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE library_lyrics SET updated_at='1970-01-01T00:00:00Z'";
+            command.ExecuteNonQuery();
+        }
+        var index = await cache.LoadLibraryIndexAsync();
+        for (int i = 0; i < values.Length; i++)
+            Check(index[library.Track + i].HasLyrics == !string.IsNullOrWhiteSpace(values[i]),
+                "Header and lyrics body disagree on blank text.");
+        string path = library.Track + 1;
+        var fresh = new LibraryLyricsRecord(path, LibraryLyricsOrigin.Sidecar, "[00:01.000]new",
+            null, "updated", DateTimeOffset.UtcNow);
+        Check(await cache.SaveLibraryBatchAsync([new(fresh, null)]) == 0,
+            "An insert overwrote an intervening row.");
+        Check(await cache.SaveLibraryBatchAsync([new(fresh, index[path])]) == 1,
+            "A valid legacy timestamp prevented a refresh.");
+        Check(await cache.SaveLibraryBatchAsync([new(fresh, index[path])]) == 0,
+            "A stale token was accepted twice.");
+    });
+
+    public static void ConcurrentLyrics() => Run(async library =>
+    {
+        string db = Path.Combine(library.Root, "library.db");
+        var cache = new SqliteLyricsCache(db);
+        foreach (var origin in new[] { LibraryLyricsOrigin.ManualEdited, LibraryLyricsOrigin.ManualEmpty })
+        {
+            await cache.SaveLibraryAsync(new LibraryLyricsRecord(library.Track,
+                LibraryLyricsOrigin.None, null, null, "old", DateTimeOffset.UnixEpoch));
+            var edited = new LibraryLyricsRecord(library.Track, origin,
+                origin == LibraryLyricsOrigin.ManualEmpty ? null : "[00:01.000]mine",
+                null, "manual", DateTimeOffset.UtcNow);
+            var indexer = new LibraryLyricsIndexer(cache, _ =>
+            {
+                new SqliteLyricsCache(db).SaveLibraryAsync(edited).GetAwaiter().GetResult();
+                return "[00:01.000]old scan";
+            }, (_, ex) => throw ex);
+            await indexer.RefreshAsync(await library.Scan(), library.State);
+            Check(await cache.GetLibraryAsync(library.Track) == edited, "Scan erased a concurrent edit.");
+        }
+    });
+
+    public static void StalePlan() => Run(async library =>
+    {
+        var plan = await library.Scan();
+        string path = plan.Entries.Single().DestinationPath!;
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        async Task ApplyStale(LibraryPlan pending)
+        {
+            try
+            {
+                var result = await new LocalLibraryMaterializer().ApplyAsync(library.Settings, pending);
+                Check(result.Errors.Count > 0, "The stale plan was accepted.");
+            }
+            catch (InvalidDataException) { }
+            catch (IOException) { }
+        }
+        File.WriteAllText(path, "other program");
+        await ApplyStale(plan);
+        Check(File.ReadAllText(path) == "other program", "Overwrote a newly created file.");
+        plan = await library.Scan();
+        File.AppendAllText(library.Track, " different artist");
+        await ApplyStale(plan);
+        Check(File.ReadAllText(path) == "other program", "Wrote audio to an outdated path.");
+        File.Delete(path);
+        await library.Seed();
+        plan = await library.Scan();
+        Check(plan.EnrichmentOnlyCount == 1, "Expected an LRC-only repair.");
+        File.AppendAllText(path, " new external tags");
+        await ApplyStale(plan);
+    });
+
+    public static void UiSnapshot() => Run(async library =>
+    {
+        string db = Path.Combine(library.Root, "snapshot.db");
+        string dest = library.Settings.Path.DestinationDirectory;
+        var entry = (await library.Scan()).Entries.Single();
+        Task Save(params PlanEntry[] entries) =>
+            LibraryDatabase.SavePlanAsync(db, library.Source, dest, new LibraryPlan(entries));
+        var second = entry with { SourcePath = "second", Detail = "old" };
+        await Save(entry, second, entry with { SourcePath = "gone" });
+        using var connection = new SqliteConnection($"Data Source={db}");
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            CREATE TRIGGER untouched_delete BEFORE DELETE ON tracks WHEN old.source_path LIKE '%.mp3'
+            BEGIN SELECT RAISE(ABORT, 'Deleted untouched song'); END;
+            CREATE TRIGGER untouched_update BEFORE UPDATE ON tracks WHEN old.source_path LIKE '%.mp3'
+            BEGIN SELECT RAISE(ABORT, 'Updated untouched song'); END;
+            CREATE TRIGGER failed_song BEFORE INSERT ON tracks WHEN new.source_path='fail'
+            BEGIN SELECT RAISE(ABORT, 'Injected write failure'); END;
+            """;
+        command.ExecuteNonQuery();
+        try
+        {
+            await Save(entry, second with { Detail = "changed" }, entry with { SourcePath = "fail" });
+            throw new InvalidOperationException("Expected a failed insert.");
+        }
+        catch (SqliteException ex) when (ex.Message.Contains("Injected write failure")) { }
+        try
+        {
+            await Save(second with { Detail = "changed" }, entry, entry);
+            throw new InvalidOperationException("Duplicate rows were silently collapsed.");
+        }
+        catch (InvalidDataException) { }
+        var plan = (await LibraryDatabase.LoadPlanAsync(db, library.Source, dest))!;
+        Check(plan.TotalCount == 3 && plan.Entries.Single(e => e.SourcePath == "second").Detail == "old",
+            "Partial changes survived rollback.");
+        await Save(entry, second with { Detail = "changed" });
+        plan = (await LibraryDatabase.LoadPlanAsync(db, library.Source, dest))!;
+        Check(plan.TotalCount == 2 && plan.Entries.Single(e => e.SourcePath == "second").Detail == "changed",
+            "Snapshot update lost a change.");
+    });
+
+    public static void HashBoundaries() => Run(library =>
+    {
+        const int block = 32 * 1024;
+        Random random = new(587);
+        foreach (int length in new[] { 0, 1, block-1, block, block+1, 42000,
+            block*2-1, block*2, block*2+1, block*4 })
+        {
+            byte[] data = new byte[length];
+            random.NextBytes(data);
+            File.WriteAllBytes(library.Track, data);
+            byte[] expected = length <= block ? data : [..data[..block], ..data[^block..]];
+            Check(System.IO.Hashing.XxHash3.HashToUInt64(expected) == QuickFileHash.Compute(library.Track),
+                $"Legacy probe changed at {length} bytes.");
+        }
+        return Task.CompletedTask;
+    });
+
     public static void Paths() => Run(async library =>
     {
         LibraryPlan plan = await library.Scan();
@@ -98,6 +240,9 @@ internal static class SyncEdgeCases
 
         await Verify("original", 1);
         Edit("replaced");
+        var restarted = CachedPlanReconciler.Reconcile(await library.Scan(), library.State, library.Settings);
+        Check(restarted.AudioCopyCount == 1 && restarted.Entries[0].ChangedSourceHash.HasValue,
+            "A pending same-stamp edit disappeared at restart.");
         await Verify("replaced", 2);
         await Verify("replaced", 2);
         // Confirmation was dismissed. Restore the original bytes before

@@ -14,7 +14,7 @@ namespace MusicLoom.App;
 /// </summary>
 public sealed partial class MainWindow
 {
-    private Dictionary<string, LibraryLyricsRecord> _libraryFacetLyrics =
+    private Dictionary<string, LibraryLyricsHeader> _libraryFacetLyrics =
         new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, Dictionary<CloudLyricsSource, StoredProviderMatch>>
         _libraryFacetMatches = new(StringComparer.OrdinalIgnoreCase);
@@ -159,11 +159,13 @@ public sealed partial class MainWindow
         _libraryFacetLoading = true;
         try
         {
-            Dictionary<string, LibraryLyricsRecord> lyrics =
-                await new SqliteLyricsCache(DatabasePath)
-                    .LoadLibrarySnapshotAsync();
-            var matches = await new SqliteProviderMatchStore(DatabasePath)
-                .LoadSnapshotAsync();
+            string database = DatabasePath;
+            var (lyrics, matches) = await Task.Run(async () =>
+            {
+                var index = await new SqliteLyricsCache(database).LoadLibraryIndexAsync();
+                var providers = await new SqliteProviderMatchStore(database).LoadSnapshotAsync();
+                return (index, providers);
+            });
             if (_libraryFacetRefreshPending)
                 return; // A newer mutation invalidated this read mid-flight.
             _libraryFacetLyrics = lyrics;
@@ -247,7 +249,7 @@ public sealed partial class MainWindow
         string path = item.Entry.SourcePath;
         if (lyricFilter != "all")
         {
-            _libraryFacetLyrics.TryGetValue(path, out LibraryLyricsRecord? lyric);
+            _libraryFacetLyrics.TryGetValue(path, out LibraryLyricsHeader? lyric);
             bool result = lyricFilter switch
             {
                 "present" => lyric?.HasLyrics == true,

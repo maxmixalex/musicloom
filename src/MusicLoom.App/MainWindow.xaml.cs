@@ -1543,14 +1543,16 @@ public sealed partial class MainWindow : Window
     private async Task<LibraryPlan> RefreshLibraryLyricsIndexAsync(
         LibraryPlan plan,
         StateDocument state,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        AtlMetadataReader? scannedMetadata = null)
     {
         LibraryLyricsIndexer indexer = new(
             new SqliteLyricsCache(DatabasePath),
             reportError: (source, exception) =>
                 AppDiagnostics.LogException(
                     $"Could not index local lyrics for {source}.",
-                    exception));
+                    exception),
+            scannedMetadata: scannedMetadata);
 
         // Microsoft.Data.Sqlite and ATL perform synchronous I/O. Dispatch
         // the scan once rather than bouncing back to WinUI for every song.
@@ -1798,10 +1800,9 @@ public sealed partial class MainWindow : Window
             // The saved UI snapshot can predate a completed/cancelled sync.
             // Derive display readiness from the more recent state, but still
             // require a fresh scanner pass before enabling synchronization.
-            cachedPlan = CachedPlanReconciler.Reconcile(
-                cachedPlan,
-                state,
-                settings);
+            LibraryPlan snapshotPlan = cachedPlan;
+            cachedPlan = await Task.Run(() =>
+                CachedPlanReconciler.Reconcile(snapshotPlan, state, settings));
 
             if (cachedPlan.TotalCount == 0)
             {
@@ -1829,9 +1830,7 @@ public sealed partial class MainWindow : Window
                 cachedPlan);
 
             PlaylistDisplayItem[] playlists =
-                await Task.Run(
-                    () => BuildPlaylists(
-                        settings));
+                await BuildPlaylistsAsync(settings);
             PopulatePlaylists(playlists);
 
             // A cached view is for continuity only. Sync always requires a
@@ -2448,9 +2447,8 @@ public sealed partial class MainWindow : Window
                         value.Total);
                 });
 
-            LibraryScanner scanner =
-                new(
-                    new AtlMetadataReader());
+            AtlMetadataReader scannedMetadata = new(captureLyrics: true);
+            LibraryScanner scanner = new(scannedMetadata);
 
             LibraryPlan plan =
                 await Task.Run(
@@ -2467,7 +2465,8 @@ public sealed partial class MainWindow : Window
             plan = await RefreshLibraryLyricsIndexAsync(
                 plan,
                 state,
-                cancellation.Token);
+                cancellation.Token,
+                scannedMetadata);
 
             await stateStore.SaveAsync(
                 state,
@@ -2553,6 +2552,7 @@ public sealed partial class MainWindow : Window
                         DatabasePath, cancellation.Token));
 
             var rowsBySource = IndexLibraryRows();
+            RefreshLiveSyncCounters();
             SyncProgressTracker progressTracker = new();
 
             Progress<SyncExecutionProgress>
@@ -2881,12 +2881,10 @@ public sealed partial class MainWindow : Window
         SyncExecutionProgress progress,
         IReadOnlyDictionary<string, LibraryDisplayItem> rowsBySource)
     {
-        if (progress.Stage == "write-playlist")
-        {
-            RefreshPlaylistReadinessFromDisk();
-        }
-
+        // The completion/cancellation refresh rebuilds the playlists once.
+        // A progress event must not reread all playlists on the UI thread.
         if (!rowsBySource.TryGetValue(progress.SourcePath, out var item)) return;
+        string previousKind = item.Kind;
 
         if (progress.Stage == "match"
             && progress.NeteaseSongId
@@ -3004,8 +3002,13 @@ public sealed partial class MainWindow : Window
                 item.StatusBrush;
         }
 
-        RefreshLiveSyncCounters();
-        UpdateBatchMatchActions();
+        if (previousKind != item.Kind)
+        {
+            CountStatus(previousKind, -1);
+            CountStatus(item.Kind, 1);
+            DisplaySyncCounters();
+        }
+        if (!_busy) UpdateBatchMatchActions();
     }
 
     private void SetTrackSyncState(
@@ -3237,26 +3240,30 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private int _pendingRows, _warningRows, _errorRows;
+
     private void RefreshLiveSyncCounters()
     {
-        PendingCountText.Text =
-            _allLibraryItems
-                .Count(static item =>
-                    item.Kind
-                    is "pending" or "syncing")
-                .ToString("N0");
+        _pendingRows = _warningRows = _errorRows = 0;
+        foreach (var item in _allLibraryItems) CountStatus(item.Kind, 1);
+        DisplaySyncCounters();
+    }
 
-        WarningCountText.Text =
-            _allLibraryItems
-                .Count(static item =>
-                    item.Kind == "warning")
-                .ToString("N0");
+    private void CountStatus(string kind, int change)
+    {
+        switch (kind)
+        {
+            case "pending" or "syncing": _pendingRows += change; break;
+            case "warning": _warningRows += change; break;
+            case "error": _errorRows += change; break;
+        }
+    }
 
-        ErrorCountText.Text =
-            _allLibraryItems
-                .Count(static item =>
-                    item.Kind == "error")
-                .ToString("N0");
+    private void DisplaySyncCounters()
+    {
+        PendingCountText.Text = _pendingRows.ToString("N0");
+        WarningCountText.Text = _warningRows.ToString("N0");
+        ErrorCountText.Text = _errorRows.ToString("N0");
     }
 
     private async Task RefreshLibraryAfterSyncAsync(
@@ -3285,9 +3292,8 @@ public sealed partial class MainWindow : Window
                 await stateStore.LoadAsync(
                     cancellationToken);
 
-            LibraryScanner scanner =
-                new(
-                    new AtlMetadataReader());
+            AtlMetadataReader scannedMetadata = new(captureLyrics: true);
+            LibraryScanner scanner = new(scannedMetadata);
 
             LibraryPlan freshPlan =
                 await Task.Run(
@@ -3302,7 +3308,8 @@ public sealed partial class MainWindow : Window
             freshPlan = await RefreshLibraryLyricsIndexAsync(
                 freshPlan,
                 state,
-                cancellationToken);
+                cancellationToken,
+                scannedMetadata);
 
             await stateStore.SaveAsync(
                 state,
@@ -3469,10 +3476,7 @@ public sealed partial class MainWindow : Window
             RefreshDatabaseSize();
 
             PopulatePlaylists(
-                await Task.Run(
-                    () => BuildPlaylists(
-                        settings),
-                    cancellationToken));
+                await BuildPlaylistsAsync(settings, cancellationToken));
 
             SetOperationStatus(
                 L(
@@ -3640,9 +3644,8 @@ public sealed partial class MainWindow : Window
                         value.Total);
                 });
 
-            LibraryScanner scanner =
-                new(
-                    new AtlMetadataReader());
+            AtlMetadataReader scannedMetadata = new(captureLyrics: true);
+            LibraryScanner scanner = new(scannedMetadata);
 
             LibraryPlan plan =
                 await Task.Run(
@@ -3663,7 +3666,8 @@ public sealed partial class MainWindow : Window
             plan = await RefreshLibraryLyricsIndexAsync(
                 plan,
                 state,
-                cancellation.Token);
+                cancellation.Token,
+                scannedMetadata);
 
             // Scans may enrich MusicLoom's private state cache (for example
             // migrating TITLE metadata) but never mutate the source library.
@@ -3710,11 +3714,7 @@ public sealed partial class MainWindow : Window
             RefreshDatabaseSize();
 
             PlaylistDisplayItem[] playlists =
-                await Task.Run(
-                    () =>
-                        BuildPlaylists(
-                            settings),
-                    cancellation.Token);
+                await BuildPlaylistsAsync(settings, cancellation.Token);
             PopulatePlaylists(playlists);
 
             UpdateLibrarySummary(plan);
@@ -6979,8 +6979,7 @@ public sealed partial class MainWindow : Window
         }
 
         bool multi = LibraryList.SelectedItems.Count > 1;
-        int warnings = GetSelectedWarningMatches().Length;
-        int matched = GetSelectedMatchedItems().Length;
+        bool canAct = multi && !_busy;
 
         // Exactly two batch commands in multi-selection mode. When no
         // selected row is eligible, disable the command instead of
@@ -6988,11 +6987,11 @@ public sealed partial class MainWindow : Window
         ConfirmSelectedMatchesButton.Visibility =
             multi ? Visibility.Visible : Visibility.Collapsed;
         ConfirmSelectedMatchesButton.IsEnabled =
-            multi && !_busy && warnings > 0;
+            canAct && GetSelectedWarningMatches().Length > 0;
         ClearSelectedMatchesButton.Visibility =
             multi ? Visibility.Visible : Visibility.Collapsed;
         ClearSelectedMatchesButton.IsEnabled =
-            multi && !_busy && matched > 0;
+            canAct && GetSelectedMatchedItems().Length > 0;
     }
 
     private async void ConfirmSelectedMatchesButton_Click(
@@ -8104,13 +8103,24 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private PlaylistDisplayItem[]
-        BuildPlaylists(
-            MusicLoomSettings settings)
+    private int _playlistGeneration;
+
+    private Task<PlaylistDisplayItem[]> BuildPlaylistsAsync(
+        MusicLoomSettings settings, CancellationToken cancellationToken = default)
+    {
+        ++_playlistGeneration;
+        var items = _allLibraryItems.ToArray();
+        var queue = _playbackQueue.ToArray();
+        return Task.Run(() => BuildPlaylists(settings, items, queue, cancellationToken), cancellationToken);
+    }
+
+    private PlaylistDisplayItem[] BuildPlaylists(
+        MusicLoomSettings settings, LibraryDisplayItem[] items, LibraryDisplayItem[] queue,
+        CancellationToken cancellationToken)
     {
         Dictionary<string, LibraryDisplayItem>
             trackLookup =
-                _allLibraryItems.ToDictionary(
+                items.ToDictionary(
                     static item =>
                         Path.GetFullPath(
                             item.Entry.SourcePath),
@@ -8137,6 +8147,7 @@ public sealed partial class MainWindow : Window
                         StringComparer
                             .CurrentCultureIgnoreCase))
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 IReadOnlyList<string> paths =
                     PlaylistMapper.ParseM3u(
                         File.ReadAllLines(
@@ -8150,25 +8161,9 @@ public sealed partial class MainWindow : Window
                         playlistPath)
                     ?? root;
 
-                foreach (string rawPath in paths)
+                foreach (string normalized in PlaylistMapper.ResolvePaths(
+                    paths, Path.GetFullPath(playlistDirectory)))
                 {
-                    string normalized;
-                    try
-                    {
-                        normalized =
-                            Path.GetFullPath(
-                                Path.IsPathRooted(
-                                    rawPath)
-                                    ? rawPath
-                                    : Path.Combine(
-                                        playlistDirectory,
-                                        rawPath));
-                    }
-                    catch
-                    {
-                        normalized = rawPath;
-                    }
-
                     if (trackLookup.TryGetValue(
                             normalized,
                             out LibraryDisplayItem?
@@ -8195,36 +8190,11 @@ public sealed partial class MainWindow : Window
                             settings.Path
                                 .DestinationPlaylistBase);
 
-                string[] expectedLines =
-                    tracks
-                        .Where(static displayItem =>
-                            displayItem.Entry
-                                .DestinationPath
-                            is not null)
-                        .Select(displayItem =>
-                        {
-                            string relative =
-                                Path.GetRelativePath(
-                                    settings.Path
-                                        .DestinationDirectory,
-                                    displayItem.Entry
-                                        .DestinationPath!)
-                                    .Replace(
-                                        '\\',
-                                        '/');
-
-                            return
-                                string.IsNullOrEmpty(
-                                    playlistBase)
-                                    ? relative
-                                    : $"{playlistBase}/{relative}";
-                        })
-                        .ToArray();
-
-                string expected =
-                    string.Join(
-                        "\n",
-                        expectedLines);
+                string expected = string.Join("\n", tracks
+                    .Where(static item => item.Entry.Status != PlanEntryStatus.Error
+                        && item.Entry.DestinationPath is not null)
+                    .Select(item => PlaylistMapper.FormatDestination(
+                        settings.Path.DestinationDirectory, item.Entry.DestinationPath!, playlistBase)));
 
                 bool isReady =
                     File.Exists(
@@ -8248,7 +8218,7 @@ public sealed partial class MainWindow : Window
 
         LibraryDisplayItem[] uncategorized =
             SortLibraryItems(
-                _allLibraryItems
+                items
                     .Where(item =>
                         !categorized.Contains(item)),
                 "artist")
@@ -8275,7 +8245,7 @@ public sealed partial class MainWindow : Window
                     "正在播放"),
                 string.Empty,
                 string.Empty,
-                _playbackQueue.ToArray(),
+                queue,
                 IsReady: true,
                 IsVirtual: true,
                 IsNowPlaying: true));
@@ -8343,6 +8313,7 @@ public sealed partial class MainWindow : Window
         PlaylistDisplayItem? previous =
             PlaylistsList.SelectedItem as PlaylistDisplayItem;
 
+        ++_playlistGeneration;
         _playlists.Clear();
         _playlists.AddRange(playlists);
 
@@ -9552,11 +9523,11 @@ public sealed partial class MainWindow : Window
 
         if (enteringPlaylists)
         {
-            RefreshPlaylistReadinessFromDisk();
+            _ = RefreshPlaylistReadinessFromDiskAsync();
         }
     }
 
-    private void RefreshPlaylistReadinessFromDisk()
+    private async Task RefreshPlaylistReadinessFromDiskAsync()
     {
         if (_settings is not MusicLoomSettings settings
             || _allLibraryItems.Count == 0)
@@ -9566,7 +9537,11 @@ public sealed partial class MainWindow : Window
 
         try
         {
-            PopulatePlaylists(BuildPlaylists(settings));
+            var request = BuildPlaylistsAsync(settings);
+            int generation = _playlistGeneration;
+            var playlists = await request;
+            if (generation == _playlistGeneration && ReferenceEquals(settings, _settings))
+                PopulatePlaylists(playlists);
         }
         catch (Exception exception)
         {

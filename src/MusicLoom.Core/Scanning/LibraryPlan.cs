@@ -19,6 +19,28 @@ public sealed record PlanEntry(
     // Only populated when the scanner detects a content change hidden by
     // an identical size and timestamp. Other caches must see this change too.
     public ulong? ChangedSourceHash { get; init; }
+
+    // These observations belong to this live scan only. Snapshot rows and
+    // manually constructed plans have no authority to assert a file version.
+    internal AudioObservation? ObservedAudio { get; init; }
+}
+
+internal readonly record struct AudioObservation(
+    long SourceLength, long SourceTicks, long? DestinationLength, long? DestinationTicks)
+{
+    public void CheckSource(FileInfo source)
+    {
+        if (!source.Exists || source.Length != SourceLength || source.LastWriteTimeUtc.Ticks != SourceTicks)
+            throw new IOException($"Source changed after scanning: {source.FullName}");
+    }
+
+    public void CheckDestination(string path)
+    {
+        FileInfo file = new(path);
+        if (file.Exists != DestinationLength.HasValue
+            || (file.Exists && (file.Length != DestinationLength || file.LastWriteTimeUtc.Ticks != DestinationTicks)))
+            throw new IOException($"Destination changed after scanning: {path}");
+    }
 }
 
 public sealed record CoverPlanEntry(

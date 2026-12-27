@@ -115,12 +115,22 @@ public class StateStore
             if (File.Exists(Path)
                 && _loadedPrimarySuccessfully)
             {
-                File.Copy(
-                    Path,
-                    BackupPath,
-                    overwrite: true);
+                // Never truncate a link at the backup path or leave a
+                // partial backup if copying runs out of disk space.
+                string backupTemp = temporaryPath + ".bak";
+                try
+                {
+                    File.Copy(Path, backupTemp);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    File.Move(backupTemp, BackupPath, overwrite: true);
+                }
+                finally
+                {
+                    TryDelete(backupTemp);
+                }
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             File.Move(
                 temporaryPath,
                 Path,

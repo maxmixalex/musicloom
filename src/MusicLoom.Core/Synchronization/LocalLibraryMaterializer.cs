@@ -56,7 +56,12 @@ public sealed class LocalLibraryMaterializer
             cancellationToken.ThrowIfCancellationRequested();
             if ((entry.NeedsAudioCopy || entry.Status is PlanEntryStatus.Modified or PlanEntryStatus.New)
                 && entry.DestinationPath is not null)
+            {
                 LibraryPathSafety.ValidateOutput(destinationRoot, entry.DestinationPath);
+                // Validate the whole confirmed plan before touching any output.
+                entry.ObservedAudio?.CheckSource(new FileInfo(entry.SourcePath));
+                entry.ObservedAudio?.CheckDestination(entry.DestinationPath);
+            }
         }
 
         IReadOnlyList<CoverPlanEntry> covers =
@@ -183,7 +188,8 @@ public sealed class LocalLibraryMaterializer
                         await AtomicCopyWithTimesAsync(
                             entry.SourcePath,
                             destination,
-                            token);
+                            token,
+                            entry.ObservedAudio);
 
                         Interlocked.Increment(
                             ref copiedTracks);
@@ -418,7 +424,8 @@ public sealed class LocalLibraryMaterializer
     private static async Task AtomicCopyWithTimesAsync(
         string sourcePath,
         string destinationPath,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        AudioObservation? observedAudio = null)
     {
         FileInfo source = new(sourcePath);
         string temporaryPath =
@@ -480,10 +487,12 @@ public sealed class LocalLibraryMaterializer
                 source.LastAccessTimeUtc);
 
             cancellationToken.ThrowIfCancellationRequested();
+            observedAudio?.CheckSource(new FileInfo(sourcePath));
+            observedAudio?.CheckDestination(destinationPath);
             File.Move(
                 temporaryPath,
                 destinationPath,
-                overwrite: true);
+                overwrite: observedAudio is not { DestinationLength: null });
         }
         finally
         {

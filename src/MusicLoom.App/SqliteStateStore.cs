@@ -12,7 +12,7 @@ internal sealed class SqliteStateStore : StateStore
     // TrackState is immutable. Keep a shallow copy, since the caller updates
     // the same dictionary between checkpoints. A second store may have saved
     // a different snapshot since then, even in the same application.
-    private sealed record Snapshot(string Revision, Dictionary<string, TrackState> Tracks);
+    private sealed record Snapshot(string Revision, string Recipe, Dictionary<string, TrackState> Tracks);
     private Snapshot? _saved;
     private const string RevisionKey = "sync_tracks_revision";
 
@@ -248,7 +248,7 @@ internal sealed class SqliteStateStore : StateStore
                 _legacyJsonPath + ".bak");
         }
 
-        _saved = revision is null ? null : new Snapshot(revision, SnapshotTracks(state));
+        _saved = revision is null ? null : new Snapshot(revision, state.RecipeVersion, SnapshotTracks(state));
         return state;
     }
 
@@ -272,8 +272,6 @@ internal sealed class SqliteStateStore : StateStore
         await connection.OpenAsync(
             cancellationToken);
 
-        Dictionary<string, TrackState> next = SnapshotTracks(state);
-        string revision = Guid.NewGuid().ToString("N");
         using SqliteTransaction transaction = connection.BeginTransaction();
         try
         {
@@ -286,6 +284,18 @@ internal sealed class SqliteStateStore : StateStore
                 saved = null;
             }
 
+            if (saved is not null && saved.Recipe == state.RecipeVersion
+                && saved.Tracks.Count == state.Tracks.Count
+                && state.Tracks.Values.All(track =>
+                    saved.Tracks.TryGetValue(track.SourcePath, out var old) && old == track))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                transaction.Commit();
+                RecoveryWarning = null;
+                return;
+            }
+            Dictionary<string, TrackState> next = SnapshotTracks(state);
+            string revision = Guid.NewGuid().ToString("N");
             await using (SqliteCommand remove = connection.CreateCommand())
             {
                 remove.Transaction = transaction;
@@ -444,7 +454,7 @@ internal sealed class SqliteStateStore : StateStore
 
             cancellationToken.ThrowIfCancellationRequested();
             transaction.Commit();
-            _saved = new Snapshot(revision, next);
+            _saved = new Snapshot(revision, state.RecipeVersion, next);
             RecoveryWarning = null;
         }
         catch

@@ -19,7 +19,7 @@ public static class PlaylistMapper
         return paths;
     }
 
-    internal static IEnumerable<string> ResolvePaths(IEnumerable<string> paths, string directory)
+    public static IEnumerable<string> ResolvePaths(IEnumerable<string> paths, string directory)
     {
         foreach (string path in paths)
         {
@@ -53,20 +53,22 @@ public static class PlaylistMapper
                 continue;
             }
 
-            string relative =
-                Path.GetRelativePath(
-                    destinationDirectory,
-                    destinationPath)
-                    .Replace('\\', '/');
-
-            output.Add(
-                string.IsNullOrEmpty(
-                    basePath)
-                    ? relative
-                    : basePath == "/" ? "/" + relative : $"{basePath}/{relative}");
+            output.Add(FormatDestination(destinationDirectory, destinationPath, basePath));
         }
 
         return output;
+    }
+
+    public static string FormatDestination(
+        string directory, string destinationPath, string normalizedBase)
+    {
+        string relative = Path.GetRelativePath(directory, destinationPath).Replace('\\', '/');
+        return normalizedBase switch
+        {
+            "" => relative,
+            "/" => "/" + relative,
+            _ => $"{normalizedBase}/{relative}",
+        };
     }
 
     public static string NormalizeDestinationBase(

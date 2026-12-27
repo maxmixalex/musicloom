@@ -5,11 +5,25 @@ namespace MusicLoom.Metadata;
 
 public sealed class AtlMetadataReader : ITrackMetadataReader
 {
-    static AtlMetadataReader()
+    private readonly Dictionary<string, (long Size, long Ticks, string? Lyrics)>? _scanLyrics;
+
+    public AtlMetadataReader() : this(false) { }
+
+    public AtlMetadataReader(bool captureLyrics)
     {
-        // ATL exposes true multi-value Artist / AlbumArtist fields through
-        // this display separator. Canonical MusicLoom metadata uses ';'.
-        ATL.Settings.DisplayValueSeparator = ';';
+        if (captureLyrics) _scanLyrics = new(StringComparer.Ordinal);
+    }
+
+    // One scan, one consumer. Never retain audio/cover bytes or persist
+    // these observations as part of TrackMetadata or a UI snapshot.
+    public bool TryTakeLyrics(FileInfo source, out string? text)
+    {
+        text = null;
+        if (_scanLyrics is null || !_scanLyrics.Remove(source.FullName, out var row)
+            || !source.Exists || source.Length != row.Size || source.LastWriteTimeUtc.Ticks != row.Ticks)
+            return false;
+        text = row.Lyrics;
+        return true;
     }
 
     public ValueTask<TrackMetadata> ReadAsync(
@@ -18,7 +32,14 @@ public sealed class AtlMetadataReader : ITrackMetadataReader
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        Track track = new(path);
+        FileInfo? source = _scanLyrics is null ? null : new FileInfo(path);
+        bool capture = source?.Exists == true;
+        Track track = AtlTrackInspector.Open(path);
+        if (capture)
+        {
+            string? lyrics = AtlTrackInspector.ReadLyrics(track);
+            _scanLyrics![source!.FullName] = (source.Length, source.LastWriteTimeUtc.Ticks, lyrics);
+        }
 
         return ValueTask.FromResult(
             new TrackMetadata(

@@ -245,6 +245,7 @@ public sealed class SyncExecutor
                 StringComparer.OrdinalIgnoreCase),
         };
 
+        bool savingCheckpoint = false;
         int completedTracks = 0;
         List<string> completedSources = [];
         int existingLyrics = 0;
@@ -280,10 +281,11 @@ public sealed class SyncExecutor
             }
 
             string stage = "state";
-            bool canonicalOutputPending = false;
             TrackState partial;
             try
             {
+                if (!entry.NeedsAudioCopy)
+                    entry.ObservedAudio?.CheckDestination(entry.DestinationPath);
                 partial = BuildPartialState(entry, updatedState);
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -551,6 +553,7 @@ public sealed class SyncExecutor
                                 partial = partial with
                                 {
                                     Lyrics = LyricsState.Existing,
+                                    LyricsFingerprint = ComputeLyricsFingerprint(shiftedLocal),
                                     LyricsCheckedAt = DateTimeOffset.UtcNow,
                                 };
                                 existingLyrics++;
@@ -782,9 +785,7 @@ public sealed class SyncExecutor
                                 DateTimeOffset.UtcNow,
                         };
 
-                    await stateStore.SaveAsync(
-                        updatedState,
-                        cancellationToken);
+                    await SaveCheckpointAsync();
                     continue;
                 }
 
@@ -846,9 +847,6 @@ public sealed class SyncExecutor
                             cancellationToken);
                     }
                 }
-
-                canonicalOutputPending = _lyricsCache is not null
-                    || lyricsOnly;
 
                 if (lookup.Status == LyricsLookupStatus.NoLyrics
                     || lookup.Lyrics is null
@@ -922,7 +920,7 @@ public sealed class SyncExecutor
 
                 await CompleteAsync(entry, partial, expectedRecipe, index + 1);
             }
-            catch (Exception exception) when (exception is not OperationCanceledException)
+            catch (Exception exception) when (!savingCheckpoint && exception is not OperationCanceledException)
             {
                 // Persist useful partial work (copied destination, metadata,
                 // successful recognition) but never claim the current recipe
@@ -930,9 +928,7 @@ public sealed class SyncExecutor
                 // recopying an unchanged destination.
                 updatedState.Tracks[entry.SourcePath] = partial with
                 {
-                    RecipeVersion = canonicalOutputPending
-                        ? string.Empty
-                        : partial.RecipeVersion,
+                    RecipeVersion = string.Empty,
                     ProcessedAt = DateTimeOffset.UtcNow,
                 };
 
@@ -981,6 +977,15 @@ public sealed class SyncExecutor
             errors,
             completedSources);
 
+        async Task SaveCheckpointAsync()
+        {
+            // Let a failed save escape the track-level exception filter.
+            // Otherwise a completed track could also be reported as failed.
+            savingCheckpoint = true;
+            await stateStore.SaveAsync(updatedState, cancellationToken);
+            savingCheckpoint = false;
+        }
+
         async Task CompleteAsync(
             PlanEntry entry,
             TrackState trackState,
@@ -1002,18 +1007,13 @@ public sealed class SyncExecutor
             completedTracks++;
             completedSources.Add(entry.SourcePath);
 
-            progress?.Report(new SyncExecutionProgress(
-                processed,
-                work.Length,
-                entry.SourcePath,
-                "complete"));
-
             if (completedTracks % _checkpointInterval == 0)
             {
-                await stateStore.SaveAsync(
-                    updatedState,
-                    cancellationToken);
+                await SaveCheckpointAsync();
             }
+
+            progress?.Report(new SyncExecutionProgress(
+                processed, work.Length, entry.SourcePath, "complete"));
         }
     }
 
@@ -1182,7 +1182,13 @@ public sealed class SyncExecutor
         FileInfo source = new(entry.SourcePath);
         state.Tracks.TryGetValue(entry.SourcePath, out TrackState? previous);
 
+        entry.ObservedAudio?.CheckSource(source);
         ulong quickHash = QuickFileHash.Compute(entry.SourcePath);
+        if (entry.ObservedAudio is not null
+            && previous is { QuickHash: not 0 }
+            && StateStore.IsSourceStatUnchanged(previous, source)
+            && (entry.ChangedSourceHash ?? previous.QuickHash) != quickHash)
+            throw new IOException($"Source content changed after scanning: {entry.SourcePath}");
         bool sourceUnchanged =
             previous is not null
             && StateStore.IsSourceVersionUnchanged(

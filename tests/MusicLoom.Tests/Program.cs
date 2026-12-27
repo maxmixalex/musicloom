@@ -12,6 +12,15 @@ using MusicLoom.Netease;
 
 List<(string Name, Action Test)> tests =
 [
+    ("Lyrics indexes preserve Unicode blanks and legacy update tokens", SyncEdgeCases.LyricsHeaders),
+    ("Replacing the backup cannot truncate hard-linked source audio", SyncExecutorRegression.BackupLinks),
+    ("Checkpoint failures are not reported as per-track errors", SyncExecutorRegression.CheckpointFailure),
+    ("A scan cannot replace newer manual lyrics or a clear", SyncEdgeCases.ConcurrentLyrics),
+    ("A stale audio plan cannot overwrite a new destination or changed source", SyncEdgeCases.StalePlan),
+    ("Warm UI snapshots skip untouched tracks and roll back failed changes", SyncEdgeCases.UiSnapshot),
+    ("Quick probes preserve legacy samples at block boundaries", SyncEdgeCases.HashBoundaries),
+    ("Existing identical LRC removal queues repair without recopy", SyncExecutorRegression.ExistingSidecar),
+    ("A failed lyrics-only rewrite invalidates a previously successful recipe", SyncExecutorRegression.RetryExisting),
     ("Output links and stale paths cannot write into source", SyncEdgeCases.Paths),
     ("Duplicate audio and sidecar outputs cannot silently overwrite each other", SyncEdgeCases.Collisions),
     ("Missing sidecars and romanization changes only reschedule lyrics", SyncEdgeCases.Sidecars),

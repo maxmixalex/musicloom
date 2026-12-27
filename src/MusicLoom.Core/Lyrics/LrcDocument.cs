@@ -23,14 +23,25 @@ public sealed partial class LrcDocument
             return document;
         }
 
-        foreach (string rawLine in text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        ReadOnlySpan<char> input = text;
+        foreach (Range range in input.SplitAny("\r\n"))
         {
-            string line = rawLine.Trim();
-            if (line.Length == 0)
+            ReadOnlySpan<char> row = input[range].Trim();
+            if (row.IsEmpty) continue;
+
+            // Most LRC rows have a single leading timestamp. Parse that
+            // shape without MatchCollection, captured groups or Replace.
+            // Leave arbitrary placements, metadata and multiple tags to the
+            // general parser, which also handles malformed input.
+            if (TryReadLeadingTime(row, out TimeSpan timestampValue, out int start))
             {
+                string payload = row[start..].Trim().ToString();
+                var (content, enhanced) = ParseEnhancedWords(payload);
+                document.Lines.Add(new LrcLine(timestampValue, content, enhanced));
                 continue;
             }
 
+            string line = row.ToString();
             // MusicLoom's private, base64-encoded ruby extension is stored
             // ONLY in the canonical cache. Generic LRC output omits it.
             // It belongs to the immediately preceding enhanced word line.
@@ -125,6 +136,7 @@ public sealed partial class LrcDocument
 
         // Preserve input order when the original and a translation share the
         // same timestamp. List.Sort is unstable and can swap those roles.
+        if (IsChronological(document.Lines)) return document;
         LrcLine[] ordered = document.Lines
             .OrderBy(static line => line.Timestamp)
             .ToArray();
@@ -156,8 +168,16 @@ public sealed partial class LrcDocument
         }
         TimeSpan shift = TimeSpan.FromMilliseconds(
             (double)offsetMilliseconds + inheritedOffset);
+        result.Lines.EnsureCapacity(source.Lines.Count);
         foreach (LrcLine line in source.Lines)
         {
+            if (shift == TimeSpan.Zero && line.Timestamp >= TimeSpan.Zero && line.Words is null)
+            {
+                // Plain lines contain only immutable data. Retain independent
+                // collections so callers may edit either document safely.
+                result.Lines.Add(line);
+                continue;
+            }
             TimeSpan timestamp = line.Timestamp + shift;
             result.Lines.Add(line with
             {
@@ -511,13 +531,14 @@ public sealed partial class LrcDocument
 
     private string Serialize(bool includeRuby)
     {
-        StringBuilder builder = new();
+        StringBuilder builder = new(16 + 32 * Math.Min(2048, Lines.Count));
         foreach ((string key, string value) in Metadata)
             builder.Append('[').Append(key).Append(':').Append(value).Append("]\n");
 
         foreach (LrcLine line in Lines)
         {
-            builder.Append(line).Append('\n');
+            line.AppendTo(builder);
+            builder.Append('\n');
             if (includeRuby && line.Words is { Count: > 0 and <= 256 } words
                 && words.Any(static word => !string.IsNullOrWhiteSpace(word.Ruby)))
             {
@@ -543,12 +564,14 @@ public sealed partial class LrcDocument
                 builder.Append("[ml-romaji:").Append(marker).Append("]\n");
             }
         }
-        return builder.ToString().TrimEnd('\n');
+        while (builder.Length > 0 && builder[^1] == '\n') builder.Length--;
+        return builder.ToString();
     }
 
     private static (string Text, IReadOnlyList<LrcWord>? Words)
         ParseEnhancedWords(string content)
     {
+        if (!content.Contains('<')) return (content, null);
         MatchCollection marks = EnhancedTimestampRegex().Matches(content);
         if (marks.Count == 0)
         {
@@ -586,6 +609,35 @@ public sealed partial class LrcDocument
             ? (string.Concat(words.Select(static word => word.Text)),
                 words.ToArray())
             : (EnhancedTimestampRegex().Replace(content, ""), null);
+    }
+
+    private static bool TryReadLeadingTime(ReadOnlySpan<char> row, out TimeSpan time, out int start)
+    {
+        time = default;
+        start = 0;
+        if (row.Length < 10 || row[0] != '[' || row[1..].Contains('[')) return false;
+        int colon = row.IndexOf(':');
+        if (colon < 3 || colon > row.Length - 7 || row[colon + 3] != '.') return false;
+        int digits = row[colon + 6] == ']' ? 2 : 3;
+        int end = colon + 4 + digits;
+        if (end >= row.Length || row[end] != ']') return false;
+        // int.TryParse accepts trailing NULs. Require the same ASCII digits
+        // as the timestamp groups accepted by the invariant integer parser.
+        ReadOnlySpan<char> minutes = row[1..colon];
+        ReadOnlySpan<char> seconds = row.Slice(colon + 1, 2);
+        ReadOnlySpan<char> fraction = row.Slice(colon + 4, digits);
+        if (minutes.ContainsAnyExceptInRange('0', '9')
+            || seconds.ContainsAnyExceptInRange('0', '9')
+            || fraction.ContainsAnyExceptInRange('0', '9')
+            || !int.TryParse(minutes, NumberStyles.None, CultureInfo.InvariantCulture, out int m))
+            return false;
+
+        int s = (seconds[0] - '0') * 10 + (seconds[1] - '0');
+        int ms = (fraction[0] - '0') * 100 + (fraction[1] - '0') * 10
+            + (digits == 3 ? fraction[2] - '0' : 0);
+        time = TimeSpan.FromTicks((m * 60_000L + s * 1000 + ms) * TimeSpan.TicksPerMillisecond);
+        start = end + 1;
+        return true;
     }
 
     private static bool TryParseClock(Match time, out TimeSpan value)
@@ -626,29 +678,32 @@ public sealed record LrcLine(
 {
     public override string ToString()
     {
-        string prefix = FormatTag(Timestamp, '[', ']');
-        if (Words is not { Count: > 0 })
-        {
-            return prefix + Text;
-        }
-
-        StringBuilder enhanced = new(prefix);
-        foreach (LrcWord word in Words)
-        {
-            enhanced.Append(FormatTag(word.Start, '<', '>'));
-            enhanced.Append(word.Text);
-        }
-        enhanced.Append(FormatTag(Words[^1].End, '<', '>'));
-        return enhanced.ToString();
+        StringBuilder builder = new();
+        AppendTo(builder);
+        return builder.ToString();
     }
 
-    private static string FormatTag(TimeSpan time, char left, char right)
+    internal void AppendTo(StringBuilder builder)
+    {
+        AppendTag(builder, Timestamp, '[', ']');
+        if (Words is not { Count: > 0 })
+        {
+            builder.Append(Text);
+            return;
+        }
+
+        foreach (LrcWord word in Words)
+        {
+            AppendTag(builder, word.Start, '<', '>');
+            builder.Append(word.Text);
+        }
+        AppendTag(builder, Words[^1].End, '<', '>');
+    }
+
+    private static void AppendTag(StringBuilder builder, TimeSpan time, char left, char right)
     {
         long value = Math.Max(0, (long)time.TotalMilliseconds);
-        long minutes = value / 60_000;
-        long seconds = value / 1_000 % 60;
-        long milliseconds = value % 1_000;
-        return FormattableString.Invariant(
-            $"{left}{minutes:00}:{seconds:00}.{milliseconds:000}{right}");
+        builder.Append(CultureInfo.InvariantCulture,
+            $"{left}{value / 60_000:D2}:{value / 1_000 % 60:D2}.{value % 1_000:D3}{right}");
     }
 }

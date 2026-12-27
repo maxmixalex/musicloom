@@ -18,21 +18,23 @@ public static class QuickFileHash
                 FileMode.Open,
                 FileAccess.Read,
                 FileShare.Read,
-                BlockSize,
+                bufferSize: 1,
                 FileOptions.RandomAccess);
 
             long length = stream.Length;
-            int firstRead = ReadBlock(stream, buffer.AsSpan(0, BlockSize));
-
-            int total = firstRead;
+            int total = (int)Math.Min(length, BlockSize);
+            stream.ReadExactly(buffer.AsSpan(0, total));
             if (length > BlockSize)
             {
-                stream.Seek(
-                    Math.Max(0, length - BlockSize),
-                    SeekOrigin.Begin);
-                total += ReadBlock(
-                    stream,
-                    buffer.AsSpan(BlockSize, BlockSize));
+                // Existing databases hash two complete blocks even when they
+                // overlap. Reuse the bytes already read for short audio files.
+                int overlap = (int)Math.Max(0, MaximumProbeSize - length);
+                if (overlap != 0)
+                    buffer.AsSpan(BlockSize - overlap, overlap).CopyTo(buffer.AsSpan(BlockSize));
+                else if (length > MaximumProbeSize)
+                    stream.Seek(length - BlockSize, SeekOrigin.Begin);
+                stream.ReadExactly(buffer.AsSpan(BlockSize + overlap, BlockSize - overlap));
+                total = MaximumProbeSize;
             }
 
             return XxHash3.HashToUInt64(buffer.AsSpan(0, total));
@@ -41,24 +43,5 @@ public static class QuickFileHash
         {
             ArrayPool<byte>.Shared.Return(buffer);
         }
-    }
-
-    private static int ReadBlock(
-        Stream stream,
-        Span<byte> destination)
-    {
-        int total = 0;
-        while (total < destination.Length)
-        {
-            int read = stream.Read(destination[total..]);
-            if (read == 0)
-            {
-                break;
-            }
-
-            total += read;
-        }
-
-        return total;
     }
 }

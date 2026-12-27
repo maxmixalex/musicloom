@@ -53,6 +53,93 @@ internal static class SyncExecutorRegression
         await PathMigrationPreservesDriftedOldDestinationAsync();
     }
 
+    public static void BackupLinks() => BackupLinksAsync().GetAwaiter().GetResult();
+
+    private static async Task BackupLinksAsync()
+    {
+        await using Fixture fixture = await Fixture.CreateAsync(false, false);
+        await fixture.StateStore.SaveAsync(fixture.State);
+        string backup = fixture.StateStore.BackupPath;
+        byte[] source = await File.ReadAllBytesAsync(fixture.SourcePath);
+        byte[] saved = await File.ReadAllBytesAsync(fixture.StateStore.Path);
+        bool linked = OperatingSystem.IsWindows()
+            ? CreateHardLink(backup, fixture.SourcePath, IntPtr.Zero) != 0
+            : Link(fixture.SourcePath, backup) == 0;
+        if (!linked)
+            throw new IOException($"Hard link creation failed: {Marshal.GetLastPInvokeError()}");
+
+        await fixture.StateStore.SaveAsync(fixture.State);
+        True((await File.ReadAllBytesAsync(fixture.SourcePath)).SequenceEqual(source));
+        True((await File.ReadAllBytesAsync(backup)).SequenceEqual(saved));
+    }
+
+    public static void CheckpointFailure() => CheckpointFailureAsync().GetAwaiter().GetResult();
+
+    private sealed class FailsOnceStore(string path) : StateStore(path)
+    {
+        private bool _failed;
+        public override Task SaveAsync(StateDocument state, CancellationToken cancellationToken = default)
+        {
+            if (_failed) return base.SaveAsync(state, cancellationToken);
+            _failed = true;
+            throw new IOException("injected checkpoint failure");
+        }
+    }
+
+    private static async Task CheckpointFailureAsync()
+    {
+        await using Fixture fixture = await Fixture.CreateAsync(false, false);
+        var executor = new SyncExecutor(new LocalLibraryMaterializer(),
+            new FakeRecognizer(TrackRecognitionResult.NoMatch()),
+            new FakeLyricsProvider(LyricsLookupResult.NoLyrics()),
+            new FakeLyricsWriter(LyricsProbeStatus.Missing), checkpointInterval: 1);
+        try
+        {
+            await executor.ExecuteAsync(fixture.Settings, fixture.Plan, fixture.State,
+                new FailsOnceStore(fixture.StateStore.Path));
+        }
+        catch (IOException error) when (error.Message == "injected checkpoint failure")
+        {
+            return;
+        }
+        throw new InvalidOperationException("A failed checkpoint was treated as a tag error.");
+    }
+
+    public static void ExistingSidecar() => CheckExistingAsync(false).GetAwaiter().GetResult();
+    public static void RetryExisting() => CheckExistingAsync(true).GetAwaiter().GetResult();
+
+    private static async Task CheckExistingAsync(bool fail)
+    {
+        await using Fixture fixture = await Fixture.CreateAsync(true, true);
+        var settings = WithSidecars(fixture.Settings);
+        var cache = new InMemoryLibraryLyricsCache();
+        const string text = "[00:01.000]existing";
+        await cache.SaveLibraryAsync(new LibraryLyricsRecord(fixture.SourcePath,
+            LibraryLyricsOrigin.Sidecar, text, null, "local", DateTimeOffset.UtcNow));
+        string output = SidecarLrcLyricsWriter.GetSidecarPath(fixture.DestinationPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(output)!);
+        await File.WriteAllTextAsync(output, text);
+        SyncExecutor Executor(ITrackLyricsWriter writer) => new(
+            new LocalLibraryMaterializer(), new FakeRecognizer(TrackRecognitionResult.NoMatch()),
+            new FakeLyricsProvider(LyricsLookupResult.NoLyrics()), writer, libraryLyricsCache: cache);
+        var result = await Executor(new SidecarLrcLyricsWriter()).ExecuteAsync(
+            settings, fixture.Plan, fixture.State, fixture.StateStore);
+        Equal(0, result.Errors.Count);
+        Equal(0, result.WrittenLyrics);
+        if (fail)
+        {
+            var pending = new LibraryPlan([fixture.Plan.Entries[0] with
+                { NeedsAudioCopy = false, Status = PlanEntryStatus.Modified }]);
+            result = await Executor(new ThrowingLyricsWriter()).ExecuteAsync(
+                settings, pending, await fixture.StateStore.LoadAsync(), fixture.StateStore);
+            Equal(1, result.Errors.Count);
+        }
+        else File.Delete(output);
+        LibraryPlan retry = await new LibraryScanner(new CountingMetadataReader())
+            .BuildPlanAsync(settings, await fixture.StateStore.LoadAsync());
+        Equal(1, retry.EnrichmentOnlyCount);
+    }
+
     private static async Task LyricsDisabledUsesZeroNetworkAsync()
     {
         await using Fixture fixture = await Fixture.CreateAsync(

@@ -507,7 +507,7 @@ public sealed partial class MainWindow
             // Bulk snapshots avoid thousands of SQLite connections in a
             // large library. Explicit no-match records still take priority.
             var knownMatches = await matchStore.LoadSnapshotAsync(cancellation.Token);
-            var knownLyrics = await cache.LoadLibrarySnapshotAsync(cancellation.Token);
+            var knownLyrics = await cache.LoadLibraryIndexAsync(cancellation.Token);
             int concurrency = MatchingSettings.Normalize(
                 _settings.Matching.MaxConcurrency);
             await using ProviderMetadataSearchPrefetch? metadataPrefetch =
@@ -571,7 +571,7 @@ public sealed partial class MainWindow
                         continue;
 
                     knownLyrics.TryGetValue(
-                        item.Entry.SourcePath, out LibraryLyricsRecord? canonical);
+                        item.Entry.SourcePath, out LibraryLyricsHeader? canonical);
 
                     CloudLyricsCandidate? chosen;
                     if (kugouWork is not null)
@@ -659,7 +659,7 @@ public sealed partial class MainWindow
                                 cancellation.Token);
                         if (lyrics is { Lines.Count: > 0 })
                         {
-                            await cache.SaveLibraryAsync(new LibraryLyricsRecord(
+                            LibraryLyricsRecord update = new(
                                 item.Entry.SourcePath,
                                 source switch
                                 {
@@ -672,13 +672,16 @@ public sealed partial class MainWindow
                                 null,
                                 "auto-" + CloudLyricsSourceNames.Slug(source)
                                     + ":" + chosen.Id,
-                                DateTimeOffset.UtcNow),
-                                cancellation.Token);
-                            await QueueLyricOutputSyncAsync(item);
-                            if (ReferenceEquals(item, _selectedLibraryItem))
+                                DateTimeOffset.UtcNow);
+                            if (await cache.SaveLibraryBatchAsync(
+                                new[] { new IndexedLyricsUpdate(update, canonical) }, cancellation.Token) == 1)
                             {
-                                _currentLyricsRaw = lyrics.ToString();
-                                RenderLyrics();
+                                await QueueLyricOutputSyncAsync(item);
+                                if (ReferenceEquals(item, _selectedLibraryItem))
+                                {
+                                    _currentLyricsRaw = update.Text;
+                                    RenderLyrics();
+                                }
                             }
                         }
                     }
