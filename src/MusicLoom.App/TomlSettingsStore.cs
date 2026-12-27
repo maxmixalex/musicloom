@@ -155,6 +155,7 @@ internal static class TomlSettingsStore
                             values,
                             "ui.language",
                             defaults.Ui.Language),
+                    McpEnabled = ReadBool(values, "ui.mcp_enabled", false),
                     AcrylicEnabled =
                         ReadBool(
                             values,
@@ -287,6 +288,7 @@ internal static class TomlSettingsStore
             builder,
             "language",
             settings.Ui.Language);
+        builder.Append("mcp_enabled = ").AppendLine(Bool(settings.Ui.McpEnabled));
         builder.Append("acrylic_enabled = ")
             .AppendLine(
                 Bool(

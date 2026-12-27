@@ -383,6 +383,7 @@
 
                 <ListView
                     x:Name="LibraryList"
+                    ContainerContentChanging="TrackContainerChanging"
                     Grid.Row="1"
                     Visibility="Collapsed"
                     SelectionMode="Extended"
@@ -1273,6 +1274,7 @@
 
                 <ListView
                     x:Name="PlaylistTracksList"
+                    ContainerContentChanging="TrackContainerChanging"
                     Grid.Row="3"
                     DoubleTapped="PlaylistTracksList_DoubleTapped"
                     RightTapped="PlaylistTracksList_RightTapped"
@@ -1716,6 +1718,26 @@
               </StackPanel>
 
               <StackPanel Spacing="10">
+                <TextBlock x:Name="McpHeading" Text="MCP" FontSize="18" FontWeight="SemiBold" />
+                <Border Padding="18" CornerRadius="10" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                  <Grid ColumnSpacing="16">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="280" /></Grid.ColumnDefinitions>
+                    <StackPanel Spacing="5" VerticalAlignment="Center">
+                      <TextBlock x:Name="McpTitle" Text="Local MCP server" FontWeight="SemiBold" />
+                      <TextBlock x:Name="McpDescription" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                      <TextBlock x:Name="McpStatus" IsTextSelectionEnabled="True" TextWrapping="Wrap" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Spacing="10" HorizontalAlignment="Right" VerticalAlignment="Center">
+                      <ToggleSwitch x:Name="McpToggle" HorizontalAlignment="Right" Toggled="McpToggle_Toggled" />
+                      <StackPanel x:Name="McpButtons" Visibility="Collapsed" Orientation="Horizontal" Spacing="6">
+                        <Button x:Name="McpCopyUrl" Click="McpCopyUrl_Click" />
+                        <Button x:Name="McpCopyToken" Click="McpCopyToken_Click" />
+                        <Button x:Name="McpRotate" Click="McpRotate_Click" />
+                      </StackPanel>
+                    </StackPanel>
+                  </Grid>
+                </Border>
+
                 <TextBlock
                     x:Name="LogsSettingsHeadingText"
                     Text="Logs"

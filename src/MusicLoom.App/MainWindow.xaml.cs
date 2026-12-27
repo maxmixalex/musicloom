@@ -98,7 +98,6 @@ public sealed partial class MainWindow : Window
     private bool _loadingSettings = true;
     private bool _refreshingLocalizedChoices;
     private int _detailRequestId;
-    private int _artworkGeneration;
     private int _matchArtworkRequestId;
     private string? _netEaseArtworkMatchIdentity;
     private bool _netEaseArtworkRequestPending;
@@ -368,6 +367,9 @@ public sealed partial class MainWindow : Window
         object sender,
         WindowEventArgs args)
     {
+        _mcpClosed = true;
+        StopMcp();
+        StopThumbnails();
         _playerTimer?.Stop();
         _playbackTransitionCancellation
             ?.Cancel();
@@ -1597,6 +1599,7 @@ public sealed partial class MainWindow : Window
 
             await RestoreCachedLibraryAsync(
                 settings);
+            await ConfigureMcpAsync();
 
             UpdateLibraryEmptyState();
 
@@ -2335,6 +2338,8 @@ public sealed partial class MainWindow : Window
             }
         }
 
+        if (_mcpRunning && _mcpJobName == "auto_match")
+            _mcpOutcome = cancelled ? "cancelled" : failures > 0 ? "partial" : "completed";
         string summary = L(
             $"{matched:N0} matched · {missing:N0} unmatched · {cachedLyrics:N0} lyrics cached · {warnings:N0} need review · {failures:N0} errors",
             $"成功匹配 {matched:N0} · 未匹配 {missing:N0} · 缓存歌词 {cachedLyrics:N0} · 待确认 {warnings:N0} · 错误 {failures:N0}");
@@ -2366,7 +2371,7 @@ public sealed partial class MainWindow : Window
         await RunBackgroundSyncAsync();
     }
 
-    private async Task RunBackgroundSyncAsync()
+    private async Task RunBackgroundSyncAsync(bool fromMcp = false)
     {
         int runGeneration =
             ++_syncProgressGeneration;
@@ -2496,13 +2501,12 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
-            bool confirmed =
-                await ConfirmSyncPlanAsync(
-                    plan,
-                    state);
+            bool confirmed = fromMcp ? plan.ErrorCount == 0
+                : await ConfirmSyncPlanAsync(plan, state);
 
             if (!confirmed)
             {
+                if (fromMcp) _mcpOutcome = "blocked";
                 SetOperationStatus(
                     plan.ErrorCount > 0
                         ? L(
@@ -2685,6 +2689,8 @@ public sealed partial class MainWindow : Window
                         "同步已成功完成。"));
             }
 
+            if (fromMcp) _mcpOutcome = summary.Errors.Count > 0 ? "partial" :
+                summary.Warnings.Count > 0 ? "warnings" : "completed";
             if (summary.Errors.Count > 0)
             {
                 TrackSyncError first =
@@ -2745,6 +2751,7 @@ public sealed partial class MainWindow : Window
         }
         catch (OperationCanceledException)
         {
+            if (fromMcp) _mcpOutcome = "cancelled";
             ++_syncProgressGeneration;
 
             // An interrupted sync may already have checkpointed successful
@@ -2778,6 +2785,7 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception exception)
         {
+            if (fromMcp) _mcpOutcome = "failed";
             ++_syncProgressGeneration;
 
             if (executionStarted
@@ -3754,6 +3762,7 @@ public sealed partial class MainWindow : Window
         }
         catch (OperationCanceledException)
         {
+            if (_mcpRunning) _mcpOutcome = "cancelled";
             OperationStatusText.Text =
                 L(
                     "Scan cancelled.",
@@ -3763,7 +3772,9 @@ public sealed partial class MainWindow : Window
         catch (Exception exception)
         {
             _plan = null;
+            StopThumbnails();
             _allLibraryItems.Clear();
+            _mcpViewId = NewMcpId();
             LibraryList.ItemsSource = null;
             UpdateLibraryEmptyState();
 
@@ -3799,11 +3810,12 @@ public sealed partial class MainWindow : Window
                 .ToArray();
 
         _allLibraryItems.Clear();
+        _mcpViewId = NewMcpId();
         // A rescan can replace every track while retaining the same count.
         // Never apply a previous collection's provider review snapshot.
         InvalidateLibraryFacetSnapshot();
-        int artworkGeneration =
-            ++_artworkGeneration;
+        _mcpNeedsScan = false;
+        StartThumbnails(settings);
 
         foreach (PlanEntry entry
             in plan.Entries)
@@ -3907,9 +3919,10 @@ public sealed partial class MainWindow : Window
             !_busy
             && plan.PendingCount > 0;
 
-        _ = LoadArtworkThumbnailsAsync(
-            settings,
-            artworkGeneration);
+        // Prime the sorted first screen while WinUI is realizing its containers.
+        if (LibraryList.ItemsSource is LibraryDisplayItem[] visible && _thumbnailView is not null)
+            foreach (var row in visible.Take(16))
+                _ = LoadThumbnailAsync(row, _thumbnailView.Token);
 
         if (LibraryList.Items.Count > 0)
         {
@@ -5675,101 +5688,6 @@ public sealed partial class MainWindow : Window
                 line.Romanization)).ToArray();
     }
 
-    private async Task LoadArtworkThumbnailsAsync(
-        MusicLoomSettings settings, int generation)
-    {
-        // The very same MusicBee retrieval order drives thumbnails,
-        // details, the immersive full-size image and sync planning.
-        MusicBeeArtworkPreferences preferences =
-            MusicBeeArtworkPreferences.Load(
-                settings.Path.SourcePlaylistDirectory,
-                settings.Path.SourceDirectory);
-        LibraryDisplayItem[] snapshot = _allLibraryItems.ToArray();
-        Dictionary<string, BitmapImage> decoded = new(
-            StringComparer.OrdinalIgnoreCase);
-        Dictionary<string, IReadOnlyList<string>> folderImages =
-            new(StringComparer.OrdinalIgnoreCase);
-        HashSet<string> unreadable = new(StringComparer.OrdinalIgnoreCase);
-
-        foreach (LibraryDisplayItem item in snapshot)
-        {
-            if (generation != _artworkGeneration) return;
-            // Legacy cached snapshots may not carry parsed tags yet.
-            // Album-independent rules (Cover, Folder, <Filename>, Embedded)
-            // should still work rather than leaving those tracks blank.
-            TrackMetadata metadata = item.Entry.Metadata
-                ?? new TrackMetadata(null, null, null, HasEmbeddedArt: false);
-            string directory = Path.GetDirectoryName(item.Entry.SourcePath)
-                ?? string.Empty;
-            if (!folderImages.TryGetValue(directory, out var imageInventory))
-            {
-                // Directory enumeration may traverse many thousands of
-                // audio files; keep it OFF the WinUI dispatcher thread.
-                imageInventory = await Task.Run(() =>
-                    MusicBeeArtworkResolver.ListImages(directory, preferences));
-                if (generation != _artworkGeneration) return;
-                folderImages[directory] = imageInventory;
-            }
-
-            foreach (MusicBeeArtworkCandidate candidate in
-                MusicBeeArtworkResolver.Enumerate(
-                    item.Entry.SourcePath, metadata, preferences,
-                    imageInventory))
-            {
-                string key = candidate.CacheKey(item.Entry.SourcePath);
-                if (decoded.TryGetValue(key, out BitmapImage? existing))
-                {
-                    item.Artwork = existing;
-                    break;
-                }
-                if (unreadable.Contains(key)) continue;
-
-                byte[]? bytes = await Task.Run(
-                    () => ReadArtworkCandidateBytes(item.Entry, candidate));
-                if (generation != _artworkGeneration) return;
-                if (bytes is not { Length: > 0 })
-                {
-                    unreadable.Add(key);
-                    continue;
-                }
-                try
-                {
-                    BitmapImage bitmap =
-                        await CreateBitmapImageAsync(bytes);
-                    if (generation != _artworkGeneration) return;
-                    decoded[key] = bitmap;
-                    item.Artwork = bitmap;
-                    break;
-                }
-                catch (Exception error)
-                {
-                    unreadable.Add(key);
-                    AppDiagnostics.LogException(
-                        "Could not decode configured MusicBee artwork.", error);
-                }
-            }
-        }
-    }
-
-    private static string ArtworkKey(
-        LibraryDisplayItem item)
-    {
-        if (item.Entry.DestinationPath
-            is string destination)
-        {
-            return Path.GetDirectoryName(
-                       destination)
-                   ?? item.Entry.SourcePath;
-        }
-
-        return string.Join(
-            "|",
-            Path.GetDirectoryName(
-                item.Entry.SourcePath),
-            item.Artist,
-            item.Album);
-    }
-
     private static byte[]? TryReadArtworkBytes(
         MusicLoomSettings settings, PlanEntry entry)
     {
@@ -5829,9 +5747,7 @@ public sealed partial class MainWindow : Window
             try
             {
                 byte[]? artwork =
-                    AtlTrackInspector
-                        .Read(path)
-                        .Artwork;
+                    AtlTrackInspector.ReadArtwork(path);
 
                 if (artwork is
                     { Length: > 0 })
@@ -6824,7 +6740,7 @@ public sealed partial class MainWindow : Window
 
     private async Task SaveManualMatchAsync(
         LibraryDisplayItem item,
-        NeteaseMatchCandidate candidate)
+        NeteaseMatchCandidate candidate, bool refreshLyrics = true)
     {
         if (_state is null
             || _stateStore is null)
@@ -6930,8 +6846,8 @@ public sealed partial class MainWindow : Window
             _state);
         InvalidateLibraryFacetSnapshot();
 
-        RefreshCurrentMatchCard(
-            item);
+        if (ReferenceEquals(item, _selectedLibraryItem))
+            RefreshCurrentMatchCard(item);
         ConfigureAuxiliaryLongText();
 
         MarkTrackForEnrichmentSync(
@@ -6941,7 +6857,7 @@ public sealed partial class MainWindow : Window
                 "网易云匹配已更改，需要重新同步歌词。"));
         ReconcileMatchActionRows(new[] { item });
 
-        await SynchronizeMatchedLyricsAsync(new[] { item });
+        if (refreshLyrics) await SynchronizeMatchedLyricsAsync(new[] { item });
     }
 
     private async Task ConfirmNeteaseMatchAsync(
@@ -7009,9 +6925,9 @@ public sealed partial class MainWindow : Window
     }
 
     private async Task ConfirmNeteaseMatchesAsync(
-        IReadOnlyList<LibraryDisplayItem> candidates)
+        IReadOnlyList<LibraryDisplayItem> candidates, bool fromMcp = false)
     {
-        if (_busy || _state is null || _stateStore is null)
+        if ((_busy && !fromMcp) || _state is null || _stateStore is null)
         {
             return;
         }
@@ -7023,9 +6939,8 @@ public sealed partial class MainWindow : Window
                     item.Entry.SourcePath,
                     out TrackState? state)
                 || state.NeteaseSongId is null
-                || SyncExecutor.DetectMatchWarning(
-                    item.Entry,
-                    state) is null)
+                || (!fromMcp && SyncExecutor.DetectMatchWarning(
+                    item.Entry, state) is null))
             {
                 continue;
             }
@@ -7071,7 +6986,7 @@ public sealed partial class MainWindow : Window
         }
 
         UpdateBatchMatchActions();
-        await SynchronizeMatchedLyricsAsync(confirmed);
+        if (!fromMcp) await SynchronizeMatchedLyricsAsync(confirmed);
     }
 
     private async Task SuppressNeteaseMatchAsync(
@@ -7091,9 +7006,9 @@ public sealed partial class MainWindow : Window
             GetSelectedMatchedItems());
 
     private async Task SuppressNeteaseMatchesAsync(
-        IReadOnlyList<LibraryDisplayItem> candidates)
+        IReadOnlyList<LibraryDisplayItem> candidates, bool fromMcp = false)
     {
-        if (_busy || _state is null || _stateStore is null)
+        if ((_busy && !fromMcp) || _state is null || _stateStore is null)
         {
             return;
         }
@@ -8704,6 +8619,8 @@ public sealed partial class MainWindow : Window
         NumberBoxValueChangedEventArgs args) =>
         ScheduleSettingsSave();
 
+    private bool _settingsSavePending;
+
     private void ScheduleSettingsSave()
     {
         if (_loadingSettings)
@@ -8720,6 +8637,7 @@ public sealed partial class MainWindow : Window
             new();
         _settingsSaveCancellation =
             cts;
+        _settingsSavePending = true;
 
         _ = SaveSettingsAfterDelayAsync(
             cts.Token);
@@ -8758,6 +8676,7 @@ public sealed partial class MainWindow : Window
 
             ApplyAppearance(settings);
             ApplyLanguage();
+            await ConfigureMcpAsync();
 
             foreach (LibraryDisplayItem item
                 in _allLibraryItems)
@@ -8799,9 +8718,11 @@ public sealed partial class MainWindow : Window
 
             ConfigureAuxiliaryLongText();
 
-            if (planChanged
-                && _plan is not null)
+            if (planChanged)
             {
+                _plan = null;
+                _mcpNeedsScan = true;
+                _mcpViewId = NewMcpId();
                 SyncButton.IsEnabled = false;
                 OperationStatusText.Text =
                     L(
@@ -8827,6 +8748,10 @@ public sealed partial class MainWindow : Window
                     "无法保存设置"),
                 UserFacingErrors.Describe(
                     exception, IsChinese));
+        }
+        finally
+        {
+            if (_settingsSaveCancellation?.Token == cancellationToken) _settingsSavePending = false;
         }
     }
 
@@ -8936,6 +8861,7 @@ public sealed partial class MainWindow : Window
                 Language =
                     NormalizeLanguage(
                         language),
+                McpEnabled = McpToggle.IsOn,
                 AcrylicEnabled =
                     AcrylicToggle.IsOn,
                 AccentColor =
@@ -8979,6 +8905,7 @@ public sealed partial class MainWindow : Window
             PlaylistBaseBox.Text =
                 settings.Path
                     .DestinationPlaylistBase;
+            McpToggle.IsOn = settings.Ui.McpEnabled;
             AutoScanOnStartupToggle.IsOn =
                 settings.Path.AutoScanOnStartup;
             MatchConcurrencyBox.Value = MatchingSettings.Normalize(
@@ -9253,64 +9180,65 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        try
-        {
-            _settingsSaveCancellation
-                ?.Cancel();
-
-            Microsoft.Data.Sqlite
-                .SqliteConnection
-                .ClearAllPools();
-
-            await LibraryDatabase.ClearAsync(
-                DatabasePath);
-
-            TryDeleteLegacyFile(
-                LegacySnapshotPath);
-            TryDeleteLegacyFile(
-                LegacyStatePath);
-            TryDeleteLegacyFile(
-                LegacyStatePath + ".bak");
-
-            _state =
-                new StateDocument();
-            _stateStore =
-                new SqliteStateStore(
-                    DatabasePath,
-                    LegacyStatePath);
-            _plan = null;
-            _trackSyncStates.Clear();
-            _liveNeteaseMatches.Clear();
-            _manualPendingSources.Clear();
-            _allLibraryItems.Clear();
-            _playlists.Clear();
-
-            LibraryList.ItemsSource = null;
-            PlaylistsList.ItemsSource = null;
-            PlaylistTracksList.ItemsSource = null;
-            SyncButton.IsEnabled = false;
-            HideDetailPane();
-            ResetTrackDetails();
-            UpdateLibraryEmptyState();
-            RefreshDatabaseSize();
-
-            ShowInfo(
-                InfoBarSeverity.Success,
-                L(
-                    "Database cleared",
-                    "数据库已清空"),
-                L(
-                    "MusicLoom's local cache was reset. Your config.toml settings were preserved.",
-                    "MusicLoom 的本地缓存已重置；config.toml 设置已保留。"));
-        }
+        try { await ResetLibraryDatabaseAsync(); }
         catch (Exception exception)
         {
-            HandleUiException(
-                L(
-                    "Could not clear the local database.",
-                    "无法清空本地数据库。"),
-                exception);
+            HandleUiException(L("Could not clear the local database.", "无法清空本地数据库。"), exception);
         }
+    }
+
+    private async Task ResetLibraryDatabaseAsync()
+    {
+        _settingsSaveCancellation
+            ?.Cancel();
+
+        Microsoft.Data.Sqlite
+            .SqliteConnection
+            .ClearAllPools();
+
+        await LibraryDatabase.ClearAsync(
+            DatabasePath);
+
+        TryDeleteLegacyFile(
+            LegacySnapshotPath);
+        TryDeleteLegacyFile(
+            LegacyStatePath);
+        TryDeleteLegacyFile(
+            LegacyStatePath + ".bak");
+
+        _state =
+            new StateDocument();
+        _stateStore =
+            new SqliteStateStore(
+                DatabasePath,
+                LegacyStatePath);
+        _plan = null;
+        _trackSyncStates.Clear();
+        _liveNeteaseMatches.Clear();
+        _manualPendingSources.Clear();
+        StopThumbnails();
+        _allLibraryItems.Clear();
+        _mcpViewId = NewMcpId();
+        InvalidateLibraryFacetSnapshot();
+        _playlists.Clear();
+
+        LibraryList.ItemsSource = null;
+        PlaylistsList.ItemsSource = null;
+        PlaylistTracksList.ItemsSource = null;
+        SyncButton.IsEnabled = false;
+        HideDetailPane();
+        ResetTrackDetails();
+        UpdateLibraryEmptyState();
+        RefreshDatabaseSize();
+
+        ShowInfo(
+            InfoBarSeverity.Success,
+            L(
+                "Database cleared",
+                "数据库已清空"),
+            L(
+                "MusicLoom's local cache was reset. Your config.toml settings were preserved.",
+                "MusicLoom 的本地缓存已重置；config.toml 设置已保留。"));
     }
 
     private void RefreshDiagnosticsConsole()
@@ -10186,6 +10114,7 @@ public sealed partial class MainWindow : Window
                 "完全清空数据库");
         DatabasePathText.Text =
             DatabasePath;
+        UpdateMcpLabels();
         AutoScanSettingTitle.Text =
             L("Scan on startup", "启动时自动扫描");
         AutoScanSettingDescription.Text =

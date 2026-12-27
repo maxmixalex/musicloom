@@ -16,6 +16,9 @@ public sealed record MusicBeeArtworkPreferences(
         ["Cover.*", "Artwork.*", "Front.*",
          "<Filename>.*", "Embedded", "Back.*", "Folder.jpg"], false);
 
+    public bool EmbeddedFirst => Filters.Count != 0
+        && MusicBeeArtworkResolver.IsEmbeddedArtworkRule(Filters[0]);
+
     private static readonly object CacheLock = new();
     private static string? _cachedPath;
     private static DateTime _cachedWriteTime;

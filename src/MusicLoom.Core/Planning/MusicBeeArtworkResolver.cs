@@ -189,7 +189,7 @@ public static class MusicBeeArtworkResolver
             StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsEmbeddedArtworkRule(string text) =>
+    internal static bool IsEmbeddedArtworkRule(string text) =>
         string.Equals(text, "Embedded", StringComparison.OrdinalIgnoreCase)
         || text is "嵌入的" or "内嵌" or "內嵌";
 

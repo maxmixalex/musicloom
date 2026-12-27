@@ -42,6 +42,12 @@ public static class AtlTrackInspector
         return ReadLyrics(track);
     }
 
+    public static byte[]? ReadArtwork(string path)
+    {
+        var track = Open(path);
+        return track.EmbeddedPictures.Count > 0 ? track.EmbeddedPictures[0].PictureData : null;
+    }
+
     public static TrackInspection Read(string path)
     {
         Track track = new(path);

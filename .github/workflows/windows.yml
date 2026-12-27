@@ -222,13 +222,14 @@ jobs:
             $env:MUSICLOOM_WAVEFORM_SMOKE_MARKER = $waveMarker
             $env:MUSICLOOM_KARAOKE_SMOKE_MARKER = $karaokeMarker
             $env:MUSICLOOM_MATCH_SMOKE_MARKER = $matchMarker
+            $env:MUSICLOOM_MCP_SMOKE = "isolated"
             $env:MUSICLOOM_STARTUP_TRACE = $trace
             $startedAt = Get-Date
             $process = Start-Process -FilePath $Exe -PassThru
             $failure = $null
 
             try {
-              $deadline = (Get-Date).AddSeconds(30)
+              $deadline = (Get-Date).AddSeconds(50)
               while ((Get-Date) -lt $deadline -and
                       (-not (Test-Path $marker) -or
                        -not (Test-Path $waveMarker) -or
@@ -244,7 +245,7 @@ jobs:
               }
 
               if (-not $failure -and -not (Test-Path $marker)) {
-                $failure = "$Label did not activate its main window within 30 seconds."
+                $failure = "$Label did not activate its main window within 50 seconds."
               }
               if (-not $failure -and -not (Test-Path $waveMarker)) {
                 $failure = "$Label failed its native waveform render/resize smoke test."

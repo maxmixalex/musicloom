@@ -10,7 +10,12 @@ internal static class AppDiagnostics
 
     public static event Action<string>? LineWritten;
 
+    internal static bool IsolatedMcpSmoke { get; } =
+        Environment.GetEnvironmentVariable("MUSICLOOM_MCP_SMOKE") == "isolated"
+        && !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MUSICLOOM_MATCH_SMOKE_MARKER"));
+
     public static string DataDirectory { get; } =
+        IsolatedMcpSmoke ? Directory.CreateTempSubdirectory("MusicLoom-smoke-").FullName :
         Path.Combine(
             Environment.GetFolderPath(
                 Environment.SpecialFolder.LocalApplicationData),

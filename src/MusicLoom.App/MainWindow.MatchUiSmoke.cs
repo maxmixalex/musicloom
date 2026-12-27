@@ -1063,6 +1063,7 @@ public sealed partial class MainWindow
                 && lookupCount == 1,
                 "ACTUAL NetEase adapter: late artwork survives subsequent refresh");
 
+            await VerifyMcpSmokeAsync(toolbarPng, Assert);
             await File.WriteAllLinesAsync(marker, evidence);
         }
         catch (Exception error)

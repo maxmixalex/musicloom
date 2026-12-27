@@ -28,7 +28,9 @@ public sealed partial class MainWindow
         LibrarySearchBox.Focus(FocusState.Programmatic);
 
     private void LibraryClearFacetsButton_Click(
-        object sender, RoutedEventArgs e)
+        object sender, RoutedEventArgs e) => ClearLibraryFacets();
+
+    private void ClearLibraryFacets()
     {
         bool previous = _refreshingLocalizedChoices;
         _refreshingLocalizedChoices = true;

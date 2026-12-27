@@ -300,23 +300,30 @@ public sealed partial class MainWindow
         await QueueLyricOutputSyncAsync(item);
     }
 
-    private async Task QueueLyricOutputSyncAsync(
-        LibraryDisplayItem item)
+    private Task QueueLyricOutputSyncAsync(LibraryDisplayItem item) =>
+        QueueLyricOutputsAsync(new[] { item });
+
+    private async Task QueueLyricOutputsAsync(IReadOnlyList<LibraryDisplayItem> items)
     {
-        if (_state is not null && _stateStore is not null
-            && _state.Tracks.TryGetValue(
-                item.Entry.SourcePath, out var previous))
+        bool dirty = false;
+        if (_state is not null && _stateStore is not null)
         {
-            _state.Tracks[item.Entry.SourcePath] = previous with
+            foreach (var item in items)
             {
-                RecipeVersion = string.Empty,
-                ProcessedAt = DateTimeOffset.UtcNow,
-            };
-            await _stateStore.SaveAsync(_state);
+                if (!_state.Tracks.TryGetValue(item.Entry.SourcePath, out var previous)) continue;
+                _state.Tracks[item.Entry.SourcePath] = previous with
+                {
+                    RecipeVersion = string.Empty,
+                    ProcessedAt = DateTimeOffset.UtcNow,
+                };
+                dirty = true;
+            }
+            if (dirty) await _stateStore.SaveAsync(_state);
         }
-        MarkTrackForEnrichmentSync(item,
-            L("Lyrics changed; output needs synchronization.",
-              "歌词已修改，需要同步目标输出。"));
+        foreach (var item in items)
+            MarkTrackForEnrichmentSync(item,
+                L("Lyrics changed; output needs synchronization.",
+                  "歌词已修改，需要同步目标输出。"));
     }
 
     private ContentDialog CreateLyricsDialog(string title) => new()

@@ -12,6 +12,8 @@
     <ProjectReference Include="../../src/MusicLoom.LyricsProviders/MusicLoom.LyricsProviders.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="../../src/MusicLoom.App/Mcp/*.cs" Link="AppMcp/%(Filename)%(Extension)" />
+    <Compile Include="../../src/MusicLoom.App/ArtworkThumbnailLoader.cs" Link="AppPresentation/ArtworkThumbnailLoader.cs" />
     <Compile Include="../../src/MusicLoom.App/LibraryDatabase.cs"
              Link="AppPersistence/LibraryDatabase.cs" />
     <Compile Include="../../src/MusicLoom.App/SqliteStateStore.cs"

@@ -703,6 +703,7 @@ public sealed partial class MainWindow
         }
         catch (OperationCanceledException)
         {
+            if (_mcpRunning) _mcpOutcome = "cancelled";
             // User cancellation is normal and keeps all finished records.
         }
         finally
@@ -715,6 +716,7 @@ public sealed partial class MainWindow
         }
 
         InvalidateLibraryFacetSnapshot();
+        if (_mcpRunning && failures > 0 && _mcpOutcome == "running") _mcpOutcome = "partial";
 
         ShowInfo(
             failures > 0 ? InfoBarSeverity.Warning

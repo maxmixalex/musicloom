@@ -101,6 +101,9 @@ public sealed record UiSettings
     [JsonPropertyName("language")]
     public string Language { get; init; } = "system";
 
+    [JsonPropertyName("mcpEnabled")]
+    public bool McpEnabled { get; init; }
+
     [JsonPropertyName("acrylicEnabled")]
     public bool AcrylicEnabled { get; init; }
 

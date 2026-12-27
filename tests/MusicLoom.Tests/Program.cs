@@ -12,6 +12,9 @@ using MusicLoom.Netease;
 
 List<(string Name, Action Test)> tests =
 [
+    ("MCP authenticates HTTP requests, negotiates versions and isolates tool permissions", McpAndArtworkRegression.Transport),
+    ("MCP query snapshots preserve order, warnings, paging and reject stale IDs", McpAndArtworkRegression.Queries),
+    ("Demand thumbnails share images, bound concurrency and preserve per-track fallback", McpAndArtworkRegression.Covers),
     ("Lyrics indexes preserve Unicode blanks and legacy update tokens", SyncEdgeCases.LyricsHeaders),
     ("Replacing the backup cannot truncate hard-linked source audio", SyncExecutorRegression.BackupLinks),
     ("Checkpoint failures are not reported as per-track errors", SyncExecutorRegression.CheckpointFailure),
