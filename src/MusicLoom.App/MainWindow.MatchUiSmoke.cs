@@ -674,7 +674,7 @@ public sealed partial class MainWindow
             };
             host.Children.Add(immersive);
             immersive.SetTrack("Short title", "Artist", "Album", null,
-                [new LyricDisplayLine("One", null, "preferOriginal")]);
+                new[] { new LyricDisplayLine("One", null, "preferOriginal") });
             await Task.Delay(140);
             Border noTopFade = immersive.FindName("LyricsTopFade") as Border
                 ?? throw new InvalidOperationException("Top fade not found");
@@ -811,7 +811,7 @@ public sealed partial class MainWindow
             BitmapImage wideCover = await FixtureArtworkAsync(
                 Color.FromArgb(255, 90, 130, 170), width: 120, height: 64);
             immersive.SetTrack("Wide artwork", "Artist", "Album", wideCover,
-                [new LyricDisplayLine("Text", "译文", "preferOriginal")]);
+                new[] { new LyricDisplayLine("Text", "译文", "preferOriginal") });
             await Task.Delay(170);
             Border coverSurface = immersive.FindName("AlbumCoverSurface") as Border
                 ?? throw new InvalidOperationException("Cover surface not found");
@@ -850,8 +850,8 @@ public sealed partial class MainWindow
                 width: 640, height: 480);
             immersive.SetCover(detailed);
             immersive.SetLyrics(
-                [new LyricDisplayLine("Loaded after artwork", null,
-                    "preferOriginal", TimeSpan.FromSeconds(1))]);
+                new[] { new LyricDisplayLine("Loaded after artwork", null,
+                    "preferOriginal", TimeSpan.FromSeconds(1)) });
             Assert(ReferenceEquals(immersive.CurrentArtwork, detailed)
                 && detailed.PixelWidth == 640
                 && detailed.PixelHeight == 480,
@@ -888,8 +888,8 @@ public sealed partial class MainWindow
                 "Ruby: real RichTextBlock contains two timed ruby/base inline atoms");
             rubyView.Line = new LyricDisplayLine("春", null, "preferOriginal",
                 TimeSpan.FromSeconds(4),
-                [new LrcWord(TimeSpan.FromSeconds(4),
-                    TimeSpan.FromSeconds(5), "春", "haru")]);
+                new[] { new LrcWord(TimeSpan.FromSeconds(4),
+                    TimeSpan.FromSeconds(5), "春", "haru") });
             await Task.Delay(80);
             Assert(rubyView.Content is RichTextBlock secondRuby
                 && secondRuby.Blocks.Count == 1
@@ -901,8 +901,8 @@ public sealed partial class MainWindow
             // the ruby must overhang but must not widen its Japanese base.
             rubyView.Line = new LyricDisplayLine("春", null, "preferOriginal",
                 TimeSpan.Zero,
-                [new LrcWord(TimeSpan.Zero, TimeSpan.FromSeconds(1),
-                    "春", "harunoyoukinagare")]);
+                new[] { new LrcWord(TimeSpan.Zero, TimeSpan.FromSeconds(1),
+                    "春", "harunoyoukinagare") });
             await Task.Delay(85);
             Assert(rubyView.Content is RichTextBlock measuredRuby
                 && measuredRuby.Blocks[0]

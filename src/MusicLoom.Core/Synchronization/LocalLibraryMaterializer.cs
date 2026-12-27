@@ -404,6 +404,17 @@ public sealed class LocalLibraryMaterializer
                 == destination.LastWriteTimeUtc.Ticks;
     }
 
+    internal static Task EnsurePrivateAudioAsync(
+        string path, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        // Copy the current target (including its existing tags) to a sibling
+        // and replace only this name, leaving all other links untouched.
+        return File.Exists(path) && !AudioFileLinks.IsSingleLink(path)
+            ? AtomicCopyWithTimesAsync(path, path, cancellationToken)
+            : Task.CompletedTask;
+    }
+
     private static async Task AtomicCopyWithTimesAsync(
         string sourcePath,
         string destinationPath,

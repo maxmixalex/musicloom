@@ -1,3 +1,6 @@
+using System.Runtime.InteropServices;
+using MusicLoom.App;
+using MusicLoom.Tagging;
 using MusicLoom.Core.Configuration;
 using MusicLoom.Core.Enrichment;
 using MusicLoom.Core.Lyrics;
@@ -28,6 +31,8 @@ internal static class SyncExecutorRegression
         await LegacyMergedLyricsCacheForcesRefreshAsync();
         await CanonicalEmbeddedLyricsNeverUseRemoteAsync();
         await CanonicalSidecarLyricsWriteWithoutRemoteAsync();
+        await WaveHardLinkKeepsSourceLyricsAsync();
+        await UntimedLyricsPreserveOutputAsync();
         await ClearedLyricsModifyDestinationOnlyDuringSyncAsync();
         await AutomaticProviderLyricsAreNotManualEditsAsync(LibraryLyricsOrigin.AutoQq);
         await AutomaticProviderLyricsAreNotManualEditsAsync(LibraryLyricsOrigin.AutoKugou);
@@ -510,6 +515,94 @@ internal static class SyncExecutorRegression
         Equal(0, recognizer.CallCount);
         Equal(0, provider.CallCount);
         Equal(0, writer.WriteCalls);
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateHardLinkW", ExactSpelling = true,
+        CharSet = CharSet.Unicode, SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern int CreateHardLink(string link, string existing, IntPtr reserved);
+
+    [DllImport("libc", EntryPoint = "link", SetLastError = true)]
+    private static extern int Link(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string existing,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string link);
+
+    private static async Task WaveHardLinkKeepsSourceLyricsAsync()
+    {
+        await using Fixture fixture = await Fixture.CreateAsync(true, true, ".wav");
+        TestWaveFactory.WritePcm16(fixture.SourcePath);
+        TagLibSharpLyricsWriter writer = new();
+        const string text = "[00:00.200]Test";
+        await writer.WriteAsync(fixture.SourcePath, LrcDocument.Parse(text), true);
+        byte[] original = await File.ReadAllBytesAsync(fixture.SourcePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(fixture.DestinationPath)!);
+        bool linked = OperatingSystem.IsWindows()
+            ? CreateHardLink(fixture.DestinationPath, fixture.SourcePath, IntPtr.Zero) != 0
+            : Link(fixture.SourcePath, fixture.DestinationPath) == 0;
+        if (!linked)
+            throw new IOException($"Hard link creation failed: {Marshal.GetLastPInvokeError()}");
+
+        try
+        {
+            SqliteLyricsCache cache = new(Path.Combine(fixture.Root, "lyrics.db"));
+            LibraryPlan plan = await new LibraryLyricsIndexer(cache).RefreshAsync(
+                fixture.Plan, fixture.State);
+            Equal(LibraryLyricsOrigin.Embedded, (await cache.GetLibraryAsync(fixture.SourcePath))!.Origin);
+            SyncExecutionSummary result = await new SyncExecutor(
+                new LocalLibraryMaterializer(),
+                new FakeRecognizer(TrackRecognitionResult.NoMatch()),
+                new FakeLyricsProvider(LyricsLookupResult.NoLyrics()),
+                new SidecarLrcLyricsWriter(), libraryLyricsCache: cache,
+                embeddedLyricsCleaner: writer).ExecuteAsync(
+                    WithSidecars(fixture.Settings), plan, fixture.State, fixture.StateStore);
+            Equal(0, result.Errors.Count);
+            Equal(0, result.Local.CopiedTracks);
+            byte[] after = await File.ReadAllBytesAsync(fixture.SourcePath);
+            True(original.SequenceEqual(after));
+            Equal(LyricsProbeStatus.Present, (await writer.ProbeAsync(fixture.SourcePath)).Status);
+            Equal(LyricsProbeStatus.Missing, (await writer.ProbeAsync(fixture.DestinationPath)).Status);
+            Equal(1, result.WrittenLyrics);
+            Equal(text, (await File.ReadAllTextAsync(
+                SidecarLrcLyricsWriter.GetSidecarPath(fixture.DestinationPath))).Trim());
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        }
+    }
+
+    private static MusicLoomSettings WithSidecars(MusicLoomSettings settings) =>
+        settings with
+        {
+            Organizer = settings.Organizer with
+            {
+                Lyrics = settings.Organizer.Lyrics with { StorageMode = LyricsStorageModes.Sidecar },
+            },
+        };
+
+    private static async Task UntimedLyricsPreserveOutputAsync()
+    {
+        await using Fixture fixture = await Fixture.CreateAsync(true, true);
+        InMemoryLibraryLyricsCache library = new();
+        string path = SidecarLrcLyricsWriter.GetSidecarPath(fixture.DestinationPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        const string existing = "[00:01.000]Keep this";
+        await File.WriteAllTextAsync(path, existing);
+        foreach (LibraryLyricsOrigin origin in new[] { LibraryLyricsOrigin.Embedded,
+            LibraryLyricsOrigin.ManualEdited, LibraryLyricsOrigin.AutoQq, LibraryLyricsOrigin.Sidecar })
+        {
+            await library.SaveLibraryAsync(new LibraryLyricsRecord(
+                fixture.SourcePath, origin, "Untimed text", null, "test", DateTimeOffset.UtcNow));
+            SyncExecutionSummary result = await new SyncExecutor(
+                new LocalLibraryMaterializer(),
+                new FakeRecognizer(TrackRecognitionResult.NoMatch()),
+                new FakeLyricsProvider(LyricsLookupResult.NoLyrics()),
+                new SidecarLrcLyricsWriter(), libraryLyricsCache: library).ExecuteAsync(
+                    WithSidecars(fixture.Settings), fixture.Plan, fixture.State, fixture.StateStore);
+            Equal(0, result.Errors.Count);
+            Equal(0, result.WrittenLyrics);
+            Equal(existing, await File.ReadAllTextAsync(path));
+        }
     }
 
     private static async Task CanonicalSidecarLyricsWriteWithoutRemoteAsync()

@@ -37,7 +37,7 @@ public sealed partial class MainWindow
         {
             if (_selectedLibraryItem is LibraryDisplayItem selected
                 && HasCachedMatch(selected.Entry.SourcePath))
-                await SynchronizeMatchedLyricsAsync([selected]);
+                await SynchronizeMatchedLyricsAsync(new[] { selected });
         };
 
         QqMatchPanel.SearchRequested += async (_, _) =>

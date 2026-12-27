@@ -2,6 +2,7 @@ using MusicLoom.Core.Lyrics;
 using MusicLoom.Core.Scanning;
 using MusicLoom.Core.State;
 using MusicLoom.Metadata;
+using MusicLoom.Tagging;
 
 namespace MusicLoom.App;
 
@@ -25,8 +26,19 @@ internal sealed class LibraryLyricsIndexer
     {
         _cache = cache;
         _readEmbedded =
-            readEmbedded ?? AtlTrackInspector.ReadEmbeddedLyrics;
+            readEmbedded ?? ReadEmbedded;
         _reportError = reportError;
+    }
+
+    private static bool IsWave(string path) =>
+        Path.GetExtension(path).Equals(".wav", StringComparison.OrdinalIgnoreCase);
+
+    private static string? ReadEmbedded(string path)
+    {
+        string? text = AtlTrackInspector.ReadEmbeddedLyrics(path);
+        return string.IsNullOrWhiteSpace(text) && IsWave(path)
+            ? TagLibSharpLyricsWriter.ReadWaveId3Lyrics(path)
+            : text;
     }
 
     public async Task<LibraryPlan> RefreshAsync(
@@ -84,7 +96,7 @@ internal sealed class LibraryLyricsIndexer
                     && current.TryGetValue(entry.SourcePath, out var lyrics)
                     && lyrics.HasLyrics
                     && state.Tracks.TryGetValue(entry.SourcePath, out var track)
-                    && ((lyrics.Origin == LibraryLyricsOrigin.Sidecar
+                    && ((lyrics.Origin is LibraryLyricsOrigin.Sidecar or LibraryLyricsOrigin.Embedded
                             && lyrics.UpdatedAt > (track.LyricsCheckedAt ?? track.ProcessedAt))
                         || (lyrics.Origin == LibraryLyricsOrigin.AutoMigu
                             && track.Lyrics == LyricsState.Unknown)))
@@ -161,6 +173,9 @@ internal sealed class LibraryLyricsIndexer
             songId?.ToString() ?? "none",
             remote?.FetchedAt.UtcTicks.ToString() ?? "no-remote",
             remote?.MergeVersion.ToString() ?? "no-merge-version");
+
+        // Refresh only legacy WAV signatures that predate RIFF ID3 fallback.
+        if (IsWave(entry.SourcePath)) signature += "|wav-id3-v1";
 
         // Recover the user's prior manual confirmation when upgrading
         // from builds that had no explicit lyric-provenance mode. Ordinary

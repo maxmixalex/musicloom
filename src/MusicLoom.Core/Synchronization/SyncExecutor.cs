@@ -296,6 +296,20 @@ public sealed class SyncExecutor
                 continue;
             }
 
+            // Untimed text stays available in SQLite. Never serialize it as
+            // an empty LRC over a valid target or replace it via a provider.
+            async Task KeepUntimedAsync()
+            {
+                partial = partial with
+                {
+                    Lyrics = LyricsState.Existing,
+                    LyricsCheckedAt = DateTimeOffset.UtcNow,
+                    LyricsFingerprint = null,
+                };
+                existingLyrics++;
+                await CompleteAsync(entry, partial, expectedRecipe, index + 1);
+            }
+
             // Stage the partial state before any external/network operation.
             // If cancellation occurs, this is enough for the next scan to
             // reuse metadata and an already materialized destination.
@@ -303,6 +317,14 @@ public sealed class SyncExecutor
 
             try
             {
+                if (settings.Organizer.Lyrics.Enabled
+                    && (_embeddedLyricsCleaner is not null || _lyricsWriter is not SidecarLrcLyricsWriter))
+                {
+                    stage = "prepare-audio-tags";
+                    await LocalLibraryMaterializer.EnsurePrivateAudioAsync(
+                        entry.DestinationPath, cancellationToken);
+                }
+
                 // Sidecar mode owns the destination's lyrics exclusively.
                 // Strip stale embedded lyrics regardless of whether any local
                 // or remote lyrics are cached or available. This must happen
@@ -378,6 +400,11 @@ public sealed class SyncExecutor
                         }
                         stage = "write-edited-lyrics";
                         LrcDocument edited = LrcDocument.Parse(editedText);
+                        if (edited.Lines.Count == 0)
+                        {
+                            await KeepUntimedAsync();
+                            continue;
+                        }
                         int offset = _lyricsOffsetStore is null ? 0 :
                             await _lyricsOffsetStore.GetOffsetMillisecondsAsync(
                                 entry.SourcePath, cancellationToken) ?? 0;
@@ -426,9 +453,13 @@ public sealed class SyncExecutor
                                 || storedOffset.HasValue)
                             && canonical.Text is string embeddedText)
                         {
-                            LrcDocument shifted = LrcDocument.Shift(
-                                LrcDocument.Parse(embeddedText),
-                                storedOffset ?? 0);
+                            LrcDocument embedded = LrcDocument.Parse(embeddedText);
+                            if (embedded.Lines.Count == 0)
+                            {
+                                await KeepUntimedAsync();
+                                continue;
+                            }
+                            LrcDocument shifted = LrcDocument.Shift(embedded, storedOffset ?? 0);
                             LyricsWriteResult result = await _lyricsWriter.WriteAsync(
                                 entry.DestinationPath,
                                 shifted.ForSynchronization(
@@ -495,16 +526,7 @@ public sealed class SyncExecutor
 
                         if (localDocument.Lines.Count == 0)
                         {
-                            // Untimed lyrics can still be shown from SQLite;
-                            // do not erase them or replace with NetEase.
-                            partial = partial with
-                            {
-                                Lyrics = LyricsState.Existing,
-                                LyricsCheckedAt = DateTimeOffset.UtcNow,
-                            };
-                            existingLyrics++;
-                            await CompleteAsync(
-                                entry, partial, expectedRecipe, index + 1);
+                            await KeepUntimedAsync();
                             continue;
                         }
 

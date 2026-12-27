@@ -5516,7 +5516,7 @@ public sealed partial class MainWindow : Window
 
         await CopyTextAsync(
             BuildPlainLyricText(
-                [line]));
+                new[] { line }));
     }
 
     private async void CopyLyricLineLrcItem_Click(
@@ -5537,7 +5537,7 @@ public sealed partial class MainWindow : Window
 
         await CopyTextAsync(
             BuildLrcLyricText(
-                [line]));
+                new[] { line }));
     }
 
     private static string BuildPlainLyricText(
@@ -6939,15 +6939,15 @@ public sealed partial class MainWindow : Window
             L(
                 "NetEase match changed. Lyrics need to be synchronized.",
                 "网易云匹配已更改，需要重新同步歌词。"));
-        ReconcileMatchActionRows([item]);
+        ReconcileMatchActionRows(new[] { item });
 
-        await SynchronizeMatchedLyricsAsync([item]);
+        await SynchronizeMatchedLyricsAsync(new[] { item });
     }
 
     private async Task ConfirmNeteaseMatchAsync(
         LibraryDisplayItem item)
     {
-        await ConfirmNeteaseMatchesAsync([item]);
+        await ConfirmNeteaseMatchesAsync(new[] { item });
     }
 
     private LibraryDisplayItem[] GetSelectedWarningMatches() =>
@@ -7077,7 +7077,7 @@ public sealed partial class MainWindow : Window
 
     private async Task SuppressNeteaseMatchAsync(
         LibraryDisplayItem item) =>
-        await SuppressNeteaseMatchesAsync([item]);
+        await SuppressNeteaseMatchesAsync(new[] { item });
 
     private async void ClearSelectedMatchesButton_Click(
         object sender,
