@@ -33,6 +33,8 @@ internal static class McpAndArtworkRegression
             return Task.FromResult<JsonObject>(new() { ["tool"] = call.Name });
         });
         using var server = new LibraryMcpServer(token, tools, _ => { }, port);
+        Check(server.Endpoint.Host == "localhost" && server.Endpoint.IsLoopback,
+            "Use the non-elevated HTTP.sys localhost namespace.");
         using HttpClient client = new(new HttpClientHandler { UseProxy = false });
         client.Timeout = TimeSpan.FromSeconds(8);
 
@@ -65,7 +67,7 @@ internal static class McpAndArtworkRegression
         await Post("""{"jsonrpc":"2.0","method":"notifications/initialized"}""", 202);
         var discovery = await Post(list);
         var catalogue = discovery!["result"]!["tools"]!.AsArray();
-        Check(catalogue.Count >= 25 && catalogue.Select(t => t!["name"]!.ToString()).Distinct().Count() == catalogue.Count,
+        Check(catalogue.Count == 26 && catalogue.Select(t => t!["name"]!.ToString()).Distinct().Count() == catalogue.Count,
             "Missing or duplicate tool permission");
         foreach (var tool in catalogue)
         {

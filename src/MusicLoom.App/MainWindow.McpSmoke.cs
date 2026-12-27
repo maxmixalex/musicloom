@@ -48,6 +48,19 @@ public sealed partial class MainWindow
             local.BaseAddress = _mcp.Endpoint;
             local.DefaultRequestHeaders.Authorization = new("Bearer", token);
             local.DefaultRequestHeaders.Add("Accept", "application/json, text/event-stream");
+            // Bridge keeps the original Host header when forwarding to the
+            // desktop. Verify HTTP.sys accepts that header over IPv4 as well.
+            using (HttpRequestMessage forward = new(HttpMethod.Post,
+                new UriBuilder(_mcp.Endpoint) { Host = "127.0.0.1" }.Uri))
+            {
+                forward.Headers.Host = _mcp.Endpoint.Authority;
+                forward.Content = new StringContent("""{"jsonrpc":"2.0","id":0,"method":"ping"}""",
+                    Encoding.UTF8, "application/json");
+                using var pong = await local.SendAsync(forward);
+                check(pong.IsSuccessStatusCode && JsonNode.Parse(await pong.Content.ReadAsStringAsync())?["result"] is JsonObject,
+                    "MCP: IPv4 loopback with forwarded localhost Host header");
+            }
+
             async Task<JsonObject> Call(string name, JsonObject? args = null)
             {
                 JsonObject request = new()

@@ -3,7 +3,7 @@
 ## 连接
 
 1. 在 Windows 打开 MusicLoom，进入 **设置 → MCP**，开启 **本机 MCP 服务**。服务默认关闭，开启后跟随 MusicLoom 启动，退出应用或关闭开关就会停止监听。
-2. 在 Bridge 扩展的选项里添加一个外部 MCP，名称可填 `musicloom`，传输方式选 **Streamable HTTP**。粘贴 MusicLoom 显示的完整地址 `http://127.0.0.1:39731/mcp/`，保留最后的斜杠。
+2. 在 Bridge 扩展的选项里添加一个外部 MCP，名称可填 `musicloom`，传输方式选 **Streamable HTTP**。粘贴 MusicLoom 显示的完整地址 `http://localhost:39731/mcp/`，保留最后的斜杠。
 3. 在 MusicLoom 复制认证值，直接粘贴到 Bridge 的 **Authorization** 输入框。完整值由 `Bearer`、一个空格和令牌组成。不要再加第二个 `Bearer`。如客户端提供的是单独的 Bearer Token 字段，只填空格后面的令牌。
 4. 测试连接，刷新工具列表，分别设置各工具的启用和自动批准权限。可以先只让 `library_status` 和 `library_summary` 自动执行，确认返回的是当前曲库，再按需要开放其他操作。
 

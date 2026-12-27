@@ -27,7 +27,9 @@ internal sealed class LibraryMcpServer : IDisposable
     public LibraryMcpServer(string token, LibraryMcpTools tools, Action<Exception> failed, int port = DefaultPort)
     {
         if (token.Length < 32) throw new ArgumentException("Missing access token.");
-        Endpoint = new Uri($"http://127.0.0.1:{port}/mcp/");
+        // HTTP.sys can require an administrator URL reservation for a numeric
+        // IP prefix. Use the localhost namespace and still verify peer and Host.
+        Endpoint = new Uri($"http://localhost:{port}/mcp/");
         _tools = tools;
         _failed = failed;
         _authorization = Encoding.UTF8.GetBytes("Bearer " + token);
