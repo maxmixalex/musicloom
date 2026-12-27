@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json.Nodes;
 using MusicLoom.App;
+using MusicLoom.LyricsProviders;
 using MusicLoom.Core.Configuration;
 using MusicLoom.Core.Planning;
 using MusicLoom.Core.Scanning;
@@ -94,6 +95,20 @@ internal static class McpAndArtworkRegression
         server.Dispose();
         using var restarted = new LibraryMcpServer(Guid.NewGuid().ToString("N"), tools, _ => { }, port);
         await Post(list, 401);
+    }
+
+    public static void CandidateExpiry()
+    {
+        var search = new LibraryMcpSearch();
+        var ids = Enumerable.Range(0, 630).Select(i => search.Remember(new(null,
+            new CloudLyricsCandidate(CloudLyricsSource.QqMusic, i.ToString(), "Track", "Artist", "Album", 1000)))).ToArray();
+        for (int i = 0; i < ids.Length - 300; i++)
+        {
+            try { search.Resolve(ids[i]); throw new InvalidOperationException($"Candidate {i} did not expire."); }
+            catch (McpProblem) { }
+        }
+        for (int i = ids.Length - 300; i < ids.Length; i++)
+            Check(search.Resolve(ids[i]).Cloud?.Id == i.ToString(), $"Lost recent candidate {i}");
     }
 
     private static async Task QueriesAsync()

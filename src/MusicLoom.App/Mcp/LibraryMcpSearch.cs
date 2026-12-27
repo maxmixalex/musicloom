@@ -23,10 +23,23 @@ internal sealed record McpCandidate(NeteaseMatchCandidate? Netease, CloudLyricsC
 
 internal sealed class LibraryMcpSearch
 {
+    private const int Capacity = 300;
     private readonly Dictionary<string, McpCandidate> _recent = new();
+    private readonly Queue<string> _arrival = new();
 
     public McpCandidate Resolve(string id) => _recent.TryGetValue(id, out var candidate) ? candidate
         : throw new McpProblem("Unknown or expired candidate. Repeat search_matches.");
+
+    internal string Remember(McpCandidate candidate)
+    {
+        // Dictionary slots are reused on removal, so Keys.First() can evict
+        // a result from the current search before it reaches the client.
+        if (_recent.Count == Capacity) _recent.Remove(_arrival.Dequeue());
+        string id = Guid.NewGuid().ToString("N");
+        _recent.Add(id, candidate);
+        _arrival.Enqueue(id);
+        return id;
+    }
 
     public async Task<JsonObject> SearchAsync(string provider, string query, CancellationToken token)
     {
@@ -44,9 +57,7 @@ internal sealed class LibraryMcpSearch
         JsonArray items = new();
         foreach (var c in results.Take(30))
         {
-            if (_recent.Count >= 300) _recent.Remove(_recent.Keys.First());
-            string id = Guid.NewGuid().ToString("N");
-            _recent.Add(id, c);
+            string id = Remember(c);
             items.Add((JsonNode)new JsonObject
             {
                 ["candidateId"] = id, ["provider"] = provider,

@@ -14,6 +14,7 @@ List<(string Name, Action Test)> tests =
 [
     ("MCP authenticates HTTP requests, negotiates versions and isolates tool permissions", McpAndArtworkRegression.Transport),
     ("MCP query snapshots preserve order, warnings, paging and reject stale IDs", McpAndArtworkRegression.Queries),
+    ("MCP expires only the oldest search results across repeated batches", McpAndArtworkRegression.CandidateExpiry),
     ("Demand thumbnails share images, bound concurrency and preserve per-track fallback", McpAndArtworkRegression.Covers),
     ("Lyrics indexes preserve Unicode blanks and legacy update tokens", SyncEdgeCases.LyricsHeaders),
     ("Replacing the backup cannot truncate hard-linked source audio", SyncExecutorRegression.BackupLinks),
