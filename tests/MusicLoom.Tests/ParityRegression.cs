@@ -92,6 +92,12 @@ internal static class ParityRegression
             Equal(1, plan.ModifiedCount);
             True(plan.Entries[0].NeedsAudioCopy);
             Equal(1, reader.ReadCount);
+
+            LocalMaterializeSummary applied = await new LocalLibraryMaterializer()
+                .ApplyAsync(settings, plan);
+            Equal(1, applied.CopiedTracks);
+            byte[] copied = await File.ReadAllBytesAsync(destinationPath);
+            True(changed.SequenceEqual(copied));
         }
         finally
         {

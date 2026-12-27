@@ -1,3 +1,4 @@
+using MusicLoom.Core.Lyrics;
 using MusicLoom.Core.Scanning;
 using MusicLoom.Core.Synchronization;
 using MusicLoom.LyricsProviders;
@@ -12,6 +13,41 @@ namespace MusicLoom.App;
 /// </summary>
 internal static class ProviderMatchReviewPolicy
 {
+    // A scan replaces the initial auto-provider signature with a file
+    // signature. Origin remains authoritative across rescans and restarts.
+    internal static CloudLyricsSource? AutomaticProvider(LibraryLyricsOrigin origin) => origin switch
+    {
+        LibraryLyricsOrigin.AutoQq => CloudLyricsSource.QqMusic,
+        LibraryLyricsOrigin.AutoKugou => CloudLyricsSource.KugouMusic,
+        LibraryLyricsOrigin.AutoMigu => CloudLyricsSource.MiguMusic,
+        _ => null,
+    };
+
+    internal static bool OwnsLyrics(LibraryLyricsRecord canonical, CloudLyricsSource provider)
+    {
+        if (AutomaticProvider(canonical.Origin) is { } automatic) return automatic == provider;
+        string prefix = CloudLyricsSourceNames.Slug(provider) + ":";
+        return canonical.SourceSignature.StartsWith("manual-" + prefix, StringComparison.OrdinalIgnoreCase)
+            || canonical.SourceSignature.StartsWith("auto-" + prefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static async Task<Func<PlanEntry, LibraryLyricsOrigin, TrackSyncWarning?>> LoadOutputReviewAsync(
+        string database, CancellationToken cancellationToken)
+    {
+        var snapshot = await new SqliteProviderMatchStore(database).LoadSnapshotAsync(cancellationToken);
+        return (entry, origin) =>
+        {
+            if (AutomaticProvider(origin) is not { } provider
+                || !snapshot.TryGetValue(entry.SourcePath, out var matches)
+                || !matches.TryGetValue(provider, out var match)
+                || (!match.Suppressed && !NeedsReview(entry, match)))
+                return null;
+
+            return new TrackSyncWarning(entry.SourcePath, entry.Metadata?.Title, match.Candidate?.Title,
+                entry.Metadata?.Artist, match.Candidate?.Artist, false, false) { AutomaticOrigin = origin };
+        };
+    }
+
     internal static bool NeedsReview(PlanEntry? local, StoredProviderMatch? match)
     {
         if (match?.IsMatched != true || match.Confirmed)

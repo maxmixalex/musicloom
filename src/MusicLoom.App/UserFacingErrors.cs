@@ -91,6 +91,10 @@ internal static class UserFacingErrors
             return "规范歌词未能写入数据库，请查看诊断日志。";
         }
 
+        const string conflict = "Multiple tracks would write the same file: ";
+        if (message.StartsWith(conflict, StringComparison.Ordinal))
+            return $"多首歌曲将写入同一文件，已停止同步。{message[conflict.Length..]}";
+
         // Local scan details are status descriptions, not exceptions.
         // They must remain specific and localized rather than degrading
         // into a generic error message in the track-details pane.

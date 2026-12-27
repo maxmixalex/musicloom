@@ -220,16 +220,6 @@ public sealed partial class MainWindow
         }
     }
 
-    private static bool IsProviderOwnedLyrics(
-        LibraryLyricsRecord canonical, CloudLyricsSource provider)
-    {
-        string prefix = CloudLyricsSourceNames.Slug(provider) + ":";
-        return canonical.SourceSignature.StartsWith(
-                "manual-" + prefix, StringComparison.OrdinalIgnoreCase)
-            || canonical.SourceSignature.StartsWith(
-                "auto-" + prefix, StringComparison.OrdinalIgnoreCase);
-    }
-
     private async Task SuppressCloudMatchAsync(CloudLyricsSource provider)
     {
         if (_busy || _selectedLibraryItem is not LibraryDisplayItem item)
@@ -252,7 +242,7 @@ public sealed partial class MainWindow
             LibraryLyricsRecord? canonical =
                 await cache.GetLibraryAsync(item.Entry.SourcePath);
             if (canonical is not null
-                && IsProviderOwnedLyrics(canonical, provider))
+                && ProviderMatchReviewPolicy.OwnsLyrics(canonical, provider))
             {
                 // Never remove an embedded/local/manual lyric from an
                 // unrelated provider. The sync pipeline owns output files.

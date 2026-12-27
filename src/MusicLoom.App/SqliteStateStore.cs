@@ -9,6 +9,13 @@ internal sealed class SqliteStateStore : StateStore
     private const int DatabaseSchemaVersion = 5;
     private readonly string? _legacyJsonPath;
 
+    // TrackState is immutable. Keep a shallow copy, since the caller updates
+    // the same dictionary between checkpoints. A second store may have saved
+    // a different snapshot since then, even in the same application.
+    private sealed record Snapshot(string Revision, Dictionary<string, TrackState> Tracks);
+    private Snapshot? _saved;
+    private const string RevisionKey = "sync_tracks_revision";
+
     public SqliteStateStore(
         string databasePath,
         string? legacyJsonPath = null)
@@ -58,6 +65,7 @@ internal sealed class SqliteStateStore : StateStore
         await connection.OpenAsync(
             cancellationToken);
 
+        string? revision = await ReadMetaAsync(connection, RevisionKey, cancellationToken);
         string recipe =
             await ReadMetaAsync(
                 connection,
@@ -240,8 +248,14 @@ internal sealed class SqliteStateStore : StateStore
                 _legacyJsonPath + ".bak");
         }
 
+        _saved = revision is null ? null : new Snapshot(revision, SnapshotTracks(state));
         return state;
     }
+
+    // SQLite uses binary comparison for the sync_tracks primary key. A
+    // case-only rename must remove the old spelling as well.
+    private static Dictionary<string, TrackState> SnapshotTracks(StateDocument state) =>
+        state.Tracks.Values.ToDictionary(static track => track.SourcePath, StringComparer.Ordinal);
 
     public override async Task SaveAsync(
         StateDocument state,
@@ -258,21 +272,39 @@ internal sealed class SqliteStateStore : StateStore
         await connection.OpenAsync(
             cancellationToken);
 
-        using SqliteTransaction transaction =
-            connection.BeginTransaction();
-
+        Dictionary<string, TrackState> next = SnapshotTracks(state);
+        string revision = Guid.NewGuid().ToString("N");
+        using SqliteTransaction transaction = connection.BeginTransaction();
         try
         {
-            await using (
-                SqliteCommand clear =
-                    connection.CreateCommand())
+            Snapshot? saved = _saved;
+            if (saved is not null && saved.Revision != await ReadMetaAsync(
+                    connection, RevisionKey, cancellationToken, transaction))
             {
-                clear.Transaction =
-                    transaction;
-                clear.CommandText =
-                    "DELETE FROM sync_tracks;";
-                await clear.ExecuteNonQueryAsync(
-                    cancellationToken);
+                // Another store committed. Preserve SaveAsync's full snapshot
+                // semantics instead of applying a delta to unrelated rows.
+                saved = null;
+            }
+
+            await using (SqliteCommand remove = connection.CreateCommand())
+            {
+                remove.Transaction = transaction;
+                if (saved is null)
+                {
+                    remove.CommandText = "DELETE FROM sync_tracks;";
+                    await remove.ExecuteNonQueryAsync(cancellationToken);
+                }
+                else
+                {
+                    remove.CommandText = "DELETE FROM sync_tracks WHERE source_path = $path;";
+                    SqliteParameter key = remove.Parameters.Add("$path", SqliteType.Text);
+                    foreach (string path in saved.Tracks.Keys)
+                    {
+                        if (next.ContainsKey(path)) continue;
+                        key.Value = path;
+                        await remove.ExecuteNonQueryAsync(cancellationToken);
+                    }
+                }
             }
 
             await using SqliteCommand insert =
@@ -281,7 +313,7 @@ internal sealed class SqliteStateStore : StateStore
                 transaction;
             insert.CommandText =
                 """
-                INSERT INTO sync_tracks (
+                INSERT OR REPLACE INTO sync_tracks (
                     source_path,
                     source_size,
                     source_last_write_utc_ticks,
@@ -344,134 +376,58 @@ internal sealed class SqliteStateStore : StateStore
                 );
                 """;
 
-            foreach (TrackState track
-                in state.Tracks.Values)
+            foreach ((string path, TrackState track) in next)
             {
-                cancellationToken
-                    .ThrowIfCancellationRequested();
+                cancellationToken.ThrowIfCancellationRequested();
+                if (saved is not null && saved.Tracks.TryGetValue(path, out TrackState? previous)
+                    && previous == track)
+                {
+                    continue;
+                }
 
-                insert.Parameters.Clear();
-                insert.Parameters.AddWithValue(
-                    "$source",
-                    track.SourcePath);
-                insert.Parameters.AddWithValue(
-                    "$sourceSize",
-                    track.SourceSize);
-                insert.Parameters.AddWithValue(
-                    "$sourceWrite",
-                    track.SourceLastWriteUtcTicks);
-                insert.Parameters.AddWithValue(
-                    "$quickHash",
-                    track.QuickHash.ToString(
-                        CultureInfo.InvariantCulture));
-                insert.Parameters.AddWithValue(
-                    "$recipe",
-                    track.RecipeVersion);
-                insert.Parameters.AddWithValue(
-                    "$destination",
-                    DbValue(
-                        track.DestinationPath));
-                insert.Parameters.AddWithValue(
-                    "$destinationSize",
-                    DbValue(
-                        track.DestinationSize));
-                insert.Parameters.AddWithValue(
-                    "$destinationWrite",
-                    DbValue(
-                        track.DestinationLastWriteUtcTicks));
-                insert.Parameters.AddWithValue(
-                    "$recognition",
-                    (int)track.Recognition);
-                insert.Parameters.AddWithValue(
-                    "$recognitionChecked",
-                    DbValue(
-                        track.RecognitionCheckedAt));
-                insert.Parameters.AddWithValue(
-                    "$neteaseId",
-                    DbValue(
-                        track.NeteaseSongId));
-                insert.Parameters.AddWithValue(
-                    "$neteaseName",
-                    DbValue(
-                        track.NeteaseTrackName));
-                insert.Parameters.AddWithValue(
-                    "$neteaseArtist",
-                    DbValue(
-                        track.NeteaseTrackArtist));
-                insert.Parameters.AddWithValue(
-                    "$neteaseAlbum",
-                    DbValue(
-                        track.NeteaseTrackAlbum));
-                insert.Parameters.AddWithValue(
-                    "$lyrics",
-                    (int)track.Lyrics);
-                insert.Parameters.AddWithValue(
-                    "$lyricsChecked",
-                    DbValue(
-                        track.LyricsCheckedAt));
-                insert.Parameters.AddWithValue(
-                    "$lyricsFingerprint",
-                    DbValue(
-                        track.LyricsFingerprint));
-                insert.Parameters.AddWithValue(
-                    "$metadataCaptured",
-                    track.MetadataCaptured
-                        ? 1
-                        : 0);
-                insert.Parameters.AddWithValue(
-                    "$metadataSchema",
-                    track.MetadataSchemaVersion);
-                insert.Parameters.AddWithValue(
-                    "$titleCaptured",
-                    track.TitleCaptured
-                        ? 1
-                        : 0);
-                insert.Parameters.AddWithValue(
-                    "$title",
-                    DbValue(
-                        track.Title));
-                insert.Parameters.AddWithValue(
-                    "$artist",
-                    DbValue(
-                        track.Artist));
-                insert.Parameters.AddWithValue(
-                    "$albumArtist",
-                    DbValue(
-                        track.AlbumArtist));
-                insert.Parameters.AddWithValue(
-                    "$album",
-                    DbValue(
-                        track.Album));
-                insert.Parameters.AddWithValue(
-                    "$embeddedArt",
-                    track.HasEmbeddedArt
-                        ? 1
-                        : 0);
-                insert.Parameters.AddWithValue(
-                    "$processedAt",
-                    track.ProcessedAt
-                        .ToString(
-                            "O",
-                            CultureInfo.InvariantCulture));
-                insert.Parameters.AddWithValue(
-                    "$neteaseCoverUrl",
-                    DbValue(
-                        track.NeteaseCoverUrl));
-                insert.Parameters.AddWithValue(
-                    "$neteaseSuppressed",
-                    track.NeteaseMatchSuppressed
-                        ? 1
-                        : 0);
-                insert.Parameters.AddWithValue(
-                    "$neteaseConfirmed",
-                    track.NeteaseMatchConfirmed
-                        ? 1
-                        : 0);
+                Bind("$source", track.SourcePath);
+                Bind("$sourceSize", track.SourceSize);
+                Bind("$sourceWrite", track.SourceLastWriteUtcTicks);
+                Bind("$quickHash", track.QuickHash.ToString(CultureInfo.InvariantCulture));
+                Bind("$recipe", track.RecipeVersion);
+                Bind("$destination", DbValue(track.DestinationPath));
+                Bind("$destinationSize", DbValue(track.DestinationSize));
+                Bind("$destinationWrite", DbValue(track.DestinationLastWriteUtcTicks));
+                Bind("$recognition", (int)track.Recognition);
+                Bind("$recognitionChecked", DbValue(track.RecognitionCheckedAt));
+                Bind("$neteaseId", DbValue(track.NeteaseSongId));
+                Bind("$neteaseName", DbValue(track.NeteaseTrackName));
+                Bind("$neteaseArtist", DbValue(track.NeteaseTrackArtist));
+                Bind("$neteaseAlbum", DbValue(track.NeteaseTrackAlbum));
+                Bind("$lyrics", (int)track.Lyrics);
+                Bind("$lyricsChecked", DbValue(track.LyricsCheckedAt));
+                Bind("$lyricsFingerprint", DbValue(track.LyricsFingerprint));
+                Bind("$metadataCaptured", track.MetadataCaptured ? 1 : 0);
+                Bind("$metadataSchema", track.MetadataSchemaVersion);
+                Bind("$titleCaptured", track.TitleCaptured ? 1 : 0);
+                Bind("$title", DbValue(track.Title));
+                Bind("$artist", DbValue(track.Artist));
+                Bind("$albumArtist", DbValue(track.AlbumArtist));
+                Bind("$album", DbValue(track.Album));
+                Bind("$embeddedArt", track.HasEmbeddedArt ? 1 : 0);
+                Bind("$processedAt", track.ProcessedAt.ToString("O", CultureInfo.InvariantCulture));
+                Bind("$neteaseCoverUrl", DbValue(track.NeteaseCoverUrl));
+                Bind("$neteaseSuppressed", track.NeteaseMatchSuppressed ? 1 : 0);
+                Bind("$neteaseConfirmed", track.NeteaseMatchConfirmed ? 1 : 0);
 
                 await insert.ExecuteNonQueryAsync(
                     cancellationToken);
             }
 
+            // Reuse one prepared statement and its bindings for the batch.
+            void Bind(string name, object value)
+            {
+                int index = insert.Parameters.IndexOf(name);
+                if (index < 0) insert.Parameters.AddWithValue(name, value);
+                else insert.Parameters[index].Value = value;
+            }
+
+            await WriteMetaAsync(connection, transaction, RevisionKey, revision, cancellationToken);
             await WriteMetaAsync(
                 connection,
                 transaction,
@@ -486,7 +442,9 @@ internal sealed class SqliteStateStore : StateStore
                 state.RecipeVersion,
                 cancellationToken);
 
+            cancellationToken.ThrowIfCancellationRequested();
             transaction.Commit();
+            _saved = new Snapshot(revision, next);
             RecoveryWarning = null;
         }
         catch
@@ -690,10 +648,11 @@ internal sealed class SqliteStateStore : StateStore
         ReadMetaAsync(
             SqliteConnection connection,
             string key,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            SqliteTransaction? transaction = null)
     {
-        await using SqliteCommand command =
-            connection.CreateCommand();
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText =
             """
             SELECT value

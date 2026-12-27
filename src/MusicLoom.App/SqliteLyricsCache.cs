@@ -5,8 +5,8 @@ using MusicLoom.Core.Lyrics;
 namespace MusicLoom.App;
 
 /// <summary>
-/// Canonical remote lyrics. This table intentionally survives SaveAsync's
-/// full rewrite of sync_tracks and keeps lyrics when the destination is absent.
+/// Canonical remote lyrics survive checkpoints of sync_tracks, even when
+/// the destination is absent.
 /// </summary>
 internal sealed class SqliteLyricsCache :
     ITrackLyricsCache, ILibraryLyricsCache, ILyricsOffsetStore
@@ -149,8 +149,10 @@ internal sealed class SqliteLyricsCache :
                         source_signature = excluded.source_signature,
                         updated_at = excluded.updated_at
                     WHERE $explicit = 1
-                       OR library_lyrics.origin NOT IN (
-                           $embedded, $sidecar, $manual, $edited, $empty);
+                       OR (library_lyrics.origin NOT IN (
+                               $embedded, $sidecar, $manual, $edited, $empty)
+                           AND (excluded.lrc IS NOT NULL OR library_lyrics.origin NOT IN (
+                               $qq, $kugou, $migu)));
                     """;
                 canonical.Parameters.AddWithValue("$source", sourcePath);
                 canonical.Parameters.AddWithValue(
@@ -175,6 +177,11 @@ internal sealed class SqliteLyricsCache :
                     "$edited", (int)LibraryLyricsOrigin.ManualEdited);
                 canonical.Parameters.AddWithValue(
                     "$empty", (int)LibraryLyricsOrigin.ManualEmpty);
+                // A negative provider response must not destroy the only
+                // fallback lyrics just before LibraryLyricsIndexer runs.
+                canonical.Parameters.AddWithValue("$qq", (int)LibraryLyricsOrigin.AutoQq);
+                canonical.Parameters.AddWithValue("$kugou", (int)LibraryLyricsOrigin.AutoKugou);
+                canonical.Parameters.AddWithValue("$migu", (int)LibraryLyricsOrigin.AutoMigu);
                 canonical.Parameters.AddWithValue(
                     "$explicit", explicitSelection ? 1 : 0);
                 await canonical.ExecuteNonQueryAsync(cancellationToken);

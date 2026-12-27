@@ -1540,7 +1540,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async Task RefreshLibraryLyricsIndexAsync(
+    private async Task<LibraryPlan> RefreshLibraryLyricsIndexAsync(
         LibraryPlan plan,
         StateDocument state,
         CancellationToken cancellationToken = default)
@@ -1552,11 +1552,12 @@ public sealed partial class MainWindow : Window
                     $"Could not index local lyrics for {source}.",
                     exception));
 
-        await indexer.RefreshAsync(
-            plan,
-            state,
-            cancellationToken);
+        // Microsoft.Data.Sqlite and ATL perform synchronous I/O. Dispatch
+        // the scan once rather than bouncing back to WinUI for every song.
+        LibraryPlan indexed = await Task.Run(
+            () => indexer.RefreshAsync(plan, state, cancellationToken), cancellationToken);
         InvalidateLibraryFacetSnapshot();
+        return indexed;
     }
 
     private async Task InitializeSettingsAsync()
@@ -1807,7 +1808,7 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
-            await RefreshLibraryLyricsIndexAsync(
+            cachedPlan = await RefreshLibraryLyricsIndexAsync(
                 cachedPlan,
                 state);
 
@@ -2463,7 +2464,7 @@ public sealed partial class MainWindow : Window
 
             checkingPlan = false;
 
-            await RefreshLibraryLyricsIndexAsync(
+            plan = await RefreshLibraryLyricsIndexAsync(
                 plan,
                 state,
                 cancellation.Token);
@@ -2547,8 +2548,11 @@ public sealed partial class MainWindow : Window
                     lyricsCache: lyricStore,
                     libraryLyricsCache: lyricStore,
                     embeddedLyricsCleaner: new TagLibSharpLyricsWriter(),
-                    lyricsOffsetStore: lyricStore);
+                    lyricsOffsetStore: lyricStore,
+                    reviewLyrics: await ProviderMatchReviewPolicy.LoadOutputReviewAsync(
+                        DatabasePath, cancellation.Token));
 
+            var rowsBySource = IndexLibraryRows();
             SyncProgressTracker progressTracker = new();
 
             Progress<SyncExecutionProgress>
@@ -2569,8 +2573,7 @@ public sealed partial class MainWindow : Window
                         value.Processed,
                         value.Total);
 
-                    UpdateLiveSyncRow(
-                        value);
+                    UpdateLiveSyncRow(value, rowsBySource);
                 });
 
             _liveNeteaseMatches.Clear();
@@ -2615,15 +2618,7 @@ public sealed partial class MainWindow : Window
             foreach (TrackSyncWarning warning
                 in summary.Warnings)
             {
-                LibraryDisplayItem? warningItem =
-                    _allLibraryItems
-                        .FirstOrDefault(
-                            item =>
-                                string.Equals(
-                                    item.Entry.SourcePath,
-                                    warning.SourcePath,
-                                    StringComparison.OrdinalIgnoreCase));
-
+                rowsBySource.TryGetValue(warning.SourcePath, out var warningItem);
                 warningItem?.SetStatus(
                     "warning",
                     StatusLabel(
@@ -2639,15 +2634,7 @@ public sealed partial class MainWindow : Window
             foreach (TrackSyncError error
                 in summary.Errors)
             {
-                LibraryDisplayItem? errorItem =
-                    _allLibraryItems
-                        .FirstOrDefault(
-                            item =>
-                                string.Equals(
-                                    item.Entry.SourcePath,
-                                    error.SourcePath,
-                                    StringComparison.OrdinalIgnoreCase));
-
+                rowsBySource.TryGetValue(error.SourcePath, out var errorItem);
                 errorItem?.SetStatus(
                     "error",
                     StatusLabel(
@@ -2882,27 +2869,24 @@ public sealed partial class MainWindow : Window
         return await completion.Task;
     }
 
+    private Dictionary<string, LibraryDisplayItem> IndexLibraryRows()
+    {
+        Dictionary<string, LibraryDisplayItem> rows = new(StringComparer.OrdinalIgnoreCase);
+        foreach (LibraryDisplayItem item in _allLibraryItems)
+            rows.TryAdd(item.Entry.SourcePath, item);
+        return rows;
+    }
+
     private void UpdateLiveSyncRow(
-        SyncExecutionProgress progress)
+        SyncExecutionProgress progress,
+        IReadOnlyDictionary<string, LibraryDisplayItem> rowsBySource)
     {
         if (progress.Stage == "write-playlist")
         {
             RefreshPlaylistReadinessFromDisk();
         }
 
-        LibraryDisplayItem? item =
-            _allLibraryItems
-                .FirstOrDefault(
-                    candidate =>
-                        string.Equals(
-                            candidate.Entry.SourcePath,
-                            progress.SourcePath,
-                            StringComparison.OrdinalIgnoreCase));
-
-        if (item is null)
-        {
-            return;
-        }
+        if (!rowsBySource.TryGetValue(progress.SourcePath, out var item)) return;
 
         if (progress.Stage == "match"
             && progress.NeteaseSongId
@@ -3315,7 +3299,7 @@ public sealed partial class MainWindow : Window
                                 cancellationToken),
                     cancellationToken);
 
-            await RefreshLibraryLyricsIndexAsync(
+            freshPlan = await RefreshLibraryLyricsIndexAsync(
                 freshPlan,
                 state,
                 cancellationToken);
@@ -3431,17 +3415,11 @@ public sealed partial class MainWindow : Window
                 }
             }
 
-            foreach (string sourcePath
-                in completedSources)
+            var rowsBySource = IndexLibraryRows();
+            foreach (string sourcePath in completedSources)
             {
-                LibraryDisplayItem? completed =
-                    _allLibraryItems.FirstOrDefault(
-                        item => string.Equals(
-                            item.Entry.SourcePath,
-                            sourcePath,
-                            StringComparison.OrdinalIgnoreCase));
-
-                if (completed?.Kind == "synced"
+                if (rowsBySource.TryGetValue(sourcePath, out var completed)
+                    && completed.Kind == "synced"
                     && !failedSources.Contains(sourcePath))
                 {
                     SetTrackSyncState(
@@ -3456,17 +3434,7 @@ public sealed partial class MainWindow : Window
             foreach (TrackSyncError error
                 in runErrors)
             {
-                LibraryDisplayItem? errorItem =
-                    _allLibraryItems.FirstOrDefault(
-                        item => string.Equals(
-                            item.Entry.SourcePath,
-                            error.SourcePath,
-                            StringComparison.OrdinalIgnoreCase));
-
-                if (errorItem is null)
-                {
-                    continue;
-                }
+                if (!rowsBySource.TryGetValue(error.SourcePath, out var errorItem)) continue;
 
                 errorItem.SetStatus(
                     "error",
@@ -3692,7 +3660,7 @@ public sealed partial class MainWindow : Window
                     "Indexing embedded and local lyrics…",
                     "正在索引内嵌及本地歌词……"));
 
-            await RefreshLibraryLyricsIndexAsync(
+            plan = await RefreshLibraryLyricsIndexAsync(
                 plan,
                 state,
                 cancellation.Token);
@@ -4346,6 +4314,19 @@ public sealed partial class MainWindow : Window
     private string FormatTrackMatchWarning(
         TrackSyncWarning warning)
     {
+        if (warning.AutomaticOrigin is { } origin)
+        {
+            string provider = origin switch
+            {
+                LibraryLyricsOrigin.AutoQq => L("QQ Music", "QQ音乐"),
+                LibraryLyricsOrigin.AutoKugou => L("KuGou Music", "酷狗音乐"),
+                LibraryLyricsOrigin.AutoMigu => L("Migu Music", "咪咕音乐"),
+                _ => L("Online", "在线"),
+            };
+            return L($"Review the {provider} match before syncing its lyrics.",
+                $"请先确认{provider}的匹配结果，再同步该音源的歌词。");
+        }
+
         List<string> differences = [];
 
         if (warning.TitleMismatch)
@@ -7456,7 +7437,9 @@ public sealed partial class MainWindow : Window
                     lyricsCache: lyricsCache,
                     libraryLyricsCache: lyricsCache,
                     embeddedLyricsCleaner: new TagLibSharpLyricsWriter(),
-                    lyricsOffsetStore: lyricsCache);
+                    lyricsOffsetStore: lyricsCache,
+                    reviewLyrics: await ProviderMatchReviewPolicy.LoadOutputReviewAsync(
+                        DatabasePath, cancellation.Token));
 
                 SyncProgressTracker tracker = new();
                 Progress<SyncExecutionProgress> progress =

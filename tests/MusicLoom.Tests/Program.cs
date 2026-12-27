@@ -12,8 +12,15 @@ using MusicLoom.Netease;
 
 List<(string Name, Action Test)> tests =
 [
+    ("Output links and stale paths cannot write into source", SyncEdgeCases.Paths),
+    ("Duplicate audio and sidecar outputs cannot silently overwrite each other", SyncEdgeCases.Collisions),
+    ("Missing sidecars and romanization changes only reschedule lyrics", SyncEdgeCases.Sidecars),
+    ("Relative MusicBee playlists preserve order and duplicates", SyncEdgeCases.Playlists),
+    ("SQLite checkpoints only write changed tracks and recover from rollback", SyncEdgeCases.Checkpoints),
+    ("A cancelled or temporarily locked source is not treated as valid metadata", SyncEdgeCases.Cancellation),
     ("AFP zero vector matches original WASM", FingerprintZeroVector),
     ("AFP fixed PCM peak positions match original WASM", FingerprintFixedPcm),
+    ("Malformed LRC clocks do not discard the rest of a document", MalformedLyrics),
     ("LRC parser preserves repeated timestamps", LrcRepeatedTimestamps),
     ("LRC timing offsets do not modify canonical lyrics", LyricsOffsetRegression.Run),
     ("Cloud lyric providers parse search and lyric payloads", CloudLyricsProviderRegression.Run),
@@ -77,6 +84,20 @@ foreach ((string name, Action test) in tests)
 
 Console.WriteLine($"{tests.Count - failed}/{tests.Count} tests passed");
 return failed == 0 ? 0 : 1;
+
+static void MalformedLyrics()
+{
+    LrcDocument text = LrcDocument.Parse("""
+        [offset:9223372036854775807]
+        [999999999999999999:00.00]corrupt
+        [00:01.00]<999999999999999999:00.00>first
+        [00:02.30]second
+        """);
+    LrcDocument shifted = LrcDocument.Shift(text, 0);
+    Equal(2, shifted.Lines.Count);
+    Equal("first", shifted.Lines[0].Text);
+    Equal(TimeSpan.FromMilliseconds(2300), shifted.Lines[1].Timestamp);
+}
 
 static void FingerprintZeroVector()
 {

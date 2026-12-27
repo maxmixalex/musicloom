@@ -19,6 +19,25 @@ public static class PlaylistMapper
         return paths;
     }
 
+    internal static IEnumerable<string> ResolvePaths(IEnumerable<string> paths, string directory)
+    {
+        foreach (string path in paths)
+        {
+            string full;
+            try
+            {
+                // MusicBee may export Windows separators in relative entries.
+                // Resolve against the playlist, never the working directory.
+                full = Path.GetFullPath(path.Replace('\\', Path.DirectorySeparatorChar), directory);
+            }
+            catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                continue;
+            }
+            yield return full;
+        }
+    }
+
     public static IReadOnlyList<string> Map(
         IEnumerable<string> sourcePaths,
         IReadOnlyDictionary<string, string> pathMapping,
@@ -26,6 +45,7 @@ public static class PlaylistMapper
         string destinationPlaylistBase)
     {
         List<string> output = [];
+        string basePath = NormalizeDestinationBase(destinationPlaylistBase);
         foreach (string sourcePath in sourcePaths)
         {
             if (!pathMapping.TryGetValue(sourcePath, out string? destinationPath))
@@ -38,15 +58,12 @@ public static class PlaylistMapper
                     destinationDirectory,
                     destinationPath)
                     .Replace('\\', '/');
-            string basePath =
-                NormalizeDestinationBase(
-                    destinationPlaylistBase);
 
             output.Add(
                 string.IsNullOrEmpty(
                     basePath)
                     ? relative
-                    : $"{basePath}/{relative}");
+                    : basePath == "/" ? "/" + relative : $"{basePath}/{relative}");
         }
 
         return output;

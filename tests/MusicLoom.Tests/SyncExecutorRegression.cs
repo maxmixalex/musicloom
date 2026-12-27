@@ -29,7 +29,10 @@ internal static class SyncExecutorRegression
         await CanonicalEmbeddedLyricsNeverUseRemoteAsync();
         await CanonicalSidecarLyricsWriteWithoutRemoteAsync();
         await ClearedLyricsModifyDestinationOnlyDuringSyncAsync();
-        await AutomaticProviderLyricsAreNotManualEditsAsync();
+        await AutomaticProviderLyricsAreNotManualEditsAsync(LibraryLyricsOrigin.AutoQq);
+        await AutomaticProviderLyricsAreNotManualEditsAsync(LibraryLyricsOrigin.AutoKugou);
+        await AutomaticProviderLyricsAreNotManualEditsAsync(LibraryLyricsOrigin.AutoMigu);
+        await ReviewBeforeOutputAsync();
         await FetchSuccessSurvivesOutputFailureAsync();
         await NoLyricsPreservesExistingTargetAsync();
         MatchWarningHandlesChineseAndArtistSubsets();
@@ -593,14 +596,14 @@ internal static class SyncExecutorRegression
         True(before.SequenceEqual(sourceAfter));
     }
 
-    private static async Task AutomaticProviderLyricsAreNotManualEditsAsync()
+    private static async Task AutomaticProviderLyricsAreNotManualEditsAsync(LibraryLyricsOrigin origin)
     {
         await using Fixture fixture = await Fixture.CreateAsync(
             lyricsEnabled: true, overrideExisting: false);
         InMemoryLibraryLyricsCache library = new();
         await library.SaveLibraryAsync(new LibraryLyricsRecord(
-            fixture.SourcePath, LibraryLyricsOrigin.AutoKugou,
-            "[00:01.000]Automatic match", null, "auto-kugou:test",
+            fixture.SourcePath, origin,
+            "[00:01.000]Automatic match", null, "auto:test",
             DateTimeOffset.UtcNow));
 
         FakeLyricsProvider provider = new(LyricsLookupResult.NoLyrics());
@@ -617,6 +620,51 @@ internal static class SyncExecutorRegression
         Equal(false, writer.LastOverrideExisting);
         Equal("[00:01.000]Automatic match", writer.LastLyrics?.ToString());
         Equal(0, provider.CallCount);
+    }
+
+    private static async Task ReviewBeforeOutputAsync()
+    {
+        await using Fixture fixture = await Fixture.CreateAsync(lyricsEnabled: true, overrideExisting: true);
+        InMemoryLibraryLyricsCache library = new();
+        await library.SaveLibraryAsync(new LibraryLyricsRecord(fixture.SourcePath,
+            LibraryLyricsOrigin.AutoMigu, "[00:01.000]candidate", null, "indexed", DateTimeOffset.UtcNow));
+        FakeLyricsWriter writer = new(LyricsProbeStatus.Missing);
+        string database = Path.Combine(fixture.Root, "review.db");
+        MusicLoom.App.SqliteProviderMatchStore matches = new(database);
+        const MusicLoom.LyricsProviders.CloudLyricsSource source =
+            MusicLoom.LyricsProviders.CloudLyricsSource.MiguMusic;
+        try
+        {
+            await matches.SaveMatchAsync(fixture.SourcePath, new(source, "1", "Title",
+                "Another artist", "Album", 1000), confirmed: false);
+            async Task<SyncExecutionSummary> SyncAsync(LibraryPlan plan, StateDocument state)
+            {
+                SyncExecutor executor = new(new LocalLibraryMaterializer(),
+                    new FakeRecognizer(TrackRecognitionResult.NoMatch()),
+                    new FakeLyricsProvider(LyricsLookupResult.NoLyrics()), writer,
+                    libraryLyricsCache: library,
+                    reviewLyrics: await MusicLoom.App.ProviderMatchReviewPolicy.LoadOutputReviewAsync(
+                        database, CancellationToken.None));
+                return await executor.ExecuteAsync(fixture.Settings, plan, state, fixture.StateStore);
+            }
+
+            SyncExecutionSummary gated = await SyncAsync(fixture.Plan, fixture.State);
+            Equal(1, gated.Warnings.Count);
+            Equal(0, writer.WriteCalls);
+            Equal(0, gated.CompletedTracks);
+            StateDocument pending = await fixture.StateStore.LoadAsync();
+            Equal(string.Empty, pending.Tracks[fixture.SourcePath].RecipeVersion);
+            await matches.ConfirmAsync(fixture.SourcePath, source);
+            LibraryPlan retry = new([fixture.Plan.Entries[0] with
+                { Status = PlanEntryStatus.Modified, NeedsAudioCopy = false }]);
+            SyncExecutionSummary approved = await SyncAsync(retry, pending);
+            Equal(1, approved.WrittenLyrics);
+            Equal(0, approved.Local.CopiedTracks);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        }
     }
 
     private static async Task FetchSuccessSurvivesOutputFailureAsync()

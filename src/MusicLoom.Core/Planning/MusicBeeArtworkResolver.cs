@@ -21,6 +21,10 @@ public static class MusicBeeArtworkResolver
         [".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif",
          ".tif", ".tiff"], StringComparer.OrdinalIgnoreCase);
 
+    internal static bool IsCoverReplica(string path) =>
+        ImageExtensions.Contains(Path.GetExtension(path))
+        && string.Equals(Path.GetFileNameWithoutExtension(path), "Cover", StringComparison.OrdinalIgnoreCase);
+
     public static IReadOnlyList<string> ListImages(
         string directory, MusicBeeArtworkPreferences preferences)
     {
@@ -30,8 +34,12 @@ public static class MusicBeeArtworkResolver
         try
         {
             return Directory.EnumerateFiles(directory, "*",
-                    recurse ? SearchOption.AllDirectories
-                            : SearchOption.TopDirectoryOnly)
+                    new EnumerationOptions
+                    {
+                        RecurseSubdirectories = recurse,
+                        AttributesToSkip = FileAttributes.ReparsePoint,
+                        IgnoreInaccessible = true,
+                    })
                 .Where(path => ImageExtensions.Contains(
                     System.IO.Path.GetExtension(path)))
                 .OrderBy(static path => path, StringComparer.OrdinalIgnoreCase)
@@ -72,6 +80,7 @@ public static class MusicBeeArtworkResolver
                 continue;
             }
 
+            if (images.Count == 0) continue;
             string rule = Substitute(template, audioPath, metadata)
                 .Replace('\\', '/');
             // Reject path traversal, absolute paths and arbitrary roots.

@@ -41,11 +41,13 @@ public sealed record LibraryPlan
         IReadOnlyList<CoverPlanEntry>? covers = null,
         IReadOnlyList<PlaylistPlanEntry>? playlists = null)
     {
+        AncillaryPlanned = covers is not null || playlists is not null;
         Entries = entries;
         Covers = covers ?? Array.Empty<CoverPlanEntry>();
         Playlists = playlists ?? Array.Empty<PlaylistPlanEntry>();
     }
 
+    internal bool AncillaryPlanned { get; }
     public IReadOnlyList<PlanEntry> Entries { get; }
     public IReadOnlyList<CoverPlanEntry> Covers { get; }
     public IReadOnlyList<PlaylistPlanEntry> Playlists { get; }

@@ -32,6 +32,7 @@ public sealed class LibraryScanner
         CancellationToken cancellationToken = default,
         DateTimeOffset? now = null)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         LibraryPathSafety.Validate(settings);
 
         string sourceRoot = Path.GetFullPath(settings.Path.SourceDirectory);
@@ -51,9 +52,15 @@ public sealed class LibraryScanner
             AttributesToSkip = FileAttributes.ReparsePoint,
         };
 
+        bool IsAudio(string path)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return SupportedExtensions.Contains(Path.GetExtension(path));
+        }
+
         string[] sourcePaths = Directory
             .EnumerateFiles(sourceRoot, "*", enumerationOptions)
-            .Where(static path => SupportedExtensions.Contains(Path.GetExtension(path)))
+            .Where(IsAudio)
             .Select(Path.GetFullPath)
             .Order(StringComparer.OrdinalIgnoreCase)
             .ToArray();
@@ -65,8 +72,7 @@ public sealed class LibraryScanner
             Directory.Exists(destinationRoot)
                 ? Directory.EnumerateFiles(
                         destinationRoot, "*", enumerationOptions)
-                    .Where(static path =>
-                        SupportedExtensions.Contains(Path.GetExtension(path)))
+                    .Where(IsAudio)
                     .Select(Path.GetFullPath)
                     .ToDictionary(
                         static path => path,
@@ -91,23 +97,24 @@ public sealed class LibraryScanner
                 "tracks"));
 
             FileInfo source = new(sourcePath);
-            TryGetState(state, sourcePath, out TrackState? trackState);
+            state.Tracks.TryGetValue(sourcePath, out TrackState? trackState);
 
-            bool sourceStatUnchanged =
-                trackState is not null
-                && StateStore.IsSourceStatUnchanged(trackState, source);
             bool sourceVersionUnchanged = false;
             bool quickHashNeedsCapture = false;
-
-            if (trackState is not null && sourceStatUnchanged)
+            try
             {
-                ulong quickHash = QuickFileHash.Compute(sourcePath);
-                quickHashNeedsCapture = trackState.QuickHash == 0;
-                sourceVersionUnchanged =
-                    StateStore.IsSourceVersionUnchanged(
-                        trackState,
-                        source,
-                        quickHash);
+                if (trackState is not null && StateStore.IsSourceStatUnchanged(trackState, source))
+                {
+                    ulong quickHash = QuickFileHash.Compute(sourcePath);
+                    quickHashNeedsCapture = trackState.QuickHash == 0;
+                    sourceVersionUnchanged = StateStore.IsSourceVersionUnchanged(
+                        trackState, source, quickHash);
+                }
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                entries.Add(new PlanEntry(sourcePath, null, PlanEntryStatus.Error, Detail: error.Message));
+                continue;
             }
 
             bool metadataCacheCurrent =
@@ -157,7 +164,7 @@ public sealed class LibraryScanner
                     state.Tracks[sourcePath] = trackState;
                     cachedMetadata = refreshed;
                 }
-                catch
+                catch (Exception error) when (error is not OperationCanceledException)
                 {
                     // Keep the previous metadata usable for this scan, but do
                     // not mark the schema migrated so a later scan can retry.
@@ -430,6 +437,16 @@ public sealed class LibraryScanner
             }
         }
 
+        foreach ((int index, string output) in OutputConflicts.Find(entries, settings))
+        {
+            entries[index] = entries[index] with
+            {
+                Status = PlanEntryStatus.Error,
+                Detail = $"Multiple tracks would write the same file: {output}",
+                NeedsAudioCopy = false,
+            };
+        }
+
         progress?.Report(new ScanProgress(
             sourcePaths.Length,
             sourcePaths.Length,
@@ -466,38 +483,7 @@ public sealed class LibraryScanner
                 return false;
             }
 
-            // Deterministic byte comparison rather than trusting timestamps
-            // or a short quick hash. Stop at the first mismatching block.
-            const int blockSize = 128 * 1024;
-            byte[] sourceBuffer = new byte[blockSize];
-            byte[] destinationBuffer = new byte[blockSize];
-            await using FileStream left = new(
-                sourcePath, FileMode.Open, FileAccess.Read,
-                FileShare.Read, blockSize,
-                FileOptions.Asynchronous | FileOptions.SequentialScan);
-            await using FileStream right = new(
-                destination.FullName, FileMode.Open, FileAccess.Read,
-                FileShare.Read, blockSize,
-                FileOptions.Asynchronous | FileOptions.SequentialScan);
-
-            while (true)
-            {
-                int count = await left.ReadAsync(
-                    sourceBuffer, cancellationToken);
-                if (count == 0)
-                {
-                    return true;
-                }
-
-                await right.ReadExactlyAsync(
-                    destinationBuffer.AsMemory(0, count),
-                    cancellationToken);
-                if (!sourceBuffer.AsSpan(0, count).SequenceEqual(
-                        destinationBuffer.AsSpan(0, count)))
-                {
-                    return false;
-                }
-            }
+            return await FileContent.EqualsAsync(sourcePath, destination.FullName, cancellationToken);
         }
         catch (IOException)
         {
@@ -530,29 +516,6 @@ public sealed class LibraryScanner
         return LibraryLayout.GetDestinationPath(
             musicFile,
             destinationRoot);
-    }
-
-    private static bool TryGetState(
-        StateDocument state,
-        string sourcePath,
-        out TrackState? trackState)
-    {
-        if (state.Tracks.TryGetValue(sourcePath, out trackState))
-        {
-            return true;
-        }
-
-        foreach ((string key, TrackState value) in state.Tracks)
-        {
-            if (string.Equals(key, sourcePath, StringComparison.OrdinalIgnoreCase))
-            {
-                trackState = value;
-                return true;
-            }
-        }
-
-        trackState = null;
-        return false;
     }
 
     private static bool PathsEqual(string left, string right)

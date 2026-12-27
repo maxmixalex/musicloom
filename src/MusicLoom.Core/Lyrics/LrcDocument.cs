@@ -118,18 +118,8 @@ public sealed partial class LrcDocument
                 ParseEnhancedWords(lyricText);
             foreach (Match timestamp in timestamps)
             {
-                int minutes = int.Parse(timestamp.Groups[1].Value, CultureInfo.InvariantCulture);
-                int seconds = int.Parse(timestamp.Groups[2].Value, CultureInfo.InvariantCulture);
-                string fraction = timestamp.Groups[3].Value;
-                int milliseconds = fraction.Length == 3
-                    ? int.Parse(fraction, CultureInfo.InvariantCulture)
-                    : int.Parse(fraction, CultureInfo.InvariantCulture) * 10;
-
-                document.Lines.Add(new LrcLine(
-                    TimeSpan.FromMinutes(minutes)
-                    + TimeSpan.FromSeconds(seconds)
-                    + TimeSpan.FromMilliseconds(milliseconds),
-                    plainText, words));
+                if (TryParseClock(timestamp, out var time))
+                    document.Lines.Add(new LrcLine(time, plainText, words));
             }
         }
 
@@ -153,9 +143,9 @@ public sealed partial class LrcDocument
         {
             if (string.Equals(key, "offset",
                     StringComparison.OrdinalIgnoreCase)
-                && long.TryParse(value, System.Globalization.NumberStyles.Integer,
+                && int.TryParse(value, System.Globalization.NumberStyles.Integer,
                     System.Globalization.CultureInfo.InvariantCulture,
-                    out long parsedOffset))
+                    out int parsedOffset))
             {
                 // Normalize an existing LRC offset into timestamps exactly
                 // once, rather than double-applying it in the output player.
@@ -204,6 +194,9 @@ public sealed partial class LrcDocument
         bool[] usedTranslations =
             new bool[translated.Lines.Count];
 
+        // Parsed LRCs are sorted. Keep the old search semantics for callers
+        // that assemble an out-of-order document by hand.
+        bool chronological = IsChronological(original.Lines) && IsChronological(translated.Lines);
         int searchStart = 0;
 
         for (int originalIndex = 0;
@@ -215,13 +208,6 @@ public sealed partial class LrcDocument
                 original.Lines[
                     originalIndex];
 
-            LrcLine? nextOriginal =
-                original.Lines
-                    .Skip(originalIndex + 1)
-                    .FirstOrDefault(static line =>
-                        !string.IsNullOrWhiteSpace(line.Text)
-                        && !LooksLikeCreditLine(line.Text));
-
             merged.Lines.Add(originalLine);
 
             // Credits, headers and deliberately empty timing markers have
@@ -231,6 +217,25 @@ public sealed partial class LrcDocument
                 || LooksLikeCreditLine(originalLine.Text))
             {
                 continue;
+            }
+
+            LrcLine? nextOriginal = null;
+            for (int next = originalIndex + 1; next < original.Lines.Count; next++)
+            {
+                LrcLine candidate = original.Lines[next];
+                if (string.IsNullOrWhiteSpace(candidate.Text) || LooksLikeCreditLine(candidate.Text))
+                    continue;
+                nextOriginal = candidate;
+                break;
+            }
+
+            // An expired translation cannot match any later original. It
+            // still participates in the unmatched-line pass below.
+            if (chronological)
+            {
+                while (searchStart < translated.Lines.Count
+                    && originalLine.Timestamp - translated.Lines[searchStart].Timestamp > MergeThreshold)
+                    searchStart++;
             }
 
             int bestIndex = -1;
@@ -317,23 +322,35 @@ public sealed partial class LrcDocument
                 bestIndex + 1;
         }
 
-        for (int i = 0;
-            i < translated.Lines.Count;
-            i++)
+        int firstOriginal = 0;
+        for (int i = 0; i < translated.Lines.Count; i++)
         {
-            if (!usedTranslations[i]
-                && !string.IsNullOrWhiteSpace(
-                    translated.Lines[i].Text)
-                && !original.Lines.Any(source =>
-                    !string.IsNullOrWhiteSpace(source.Text)
-                    && SameLyricText(
-                        source.Text,
-                        translated.Lines[i].Text)
-                    && (source.Timestamp - translated.Lines[i].Timestamp)
-                        .Duration() <= MergeThreshold))
+            LrcLine translation = translated.Lines[i];
+            if (usedTranslations[i] || string.IsNullOrWhiteSpace(translation.Text)) continue;
+            if (chronological)
             {
-                merged.Lines.Add(translated.Lines[i]);
+                while (firstOriginal < original.Lines.Count
+                    && translation.Timestamp - original.Lines[firstOriginal].Timestamp > MergeThreshold)
+                    firstOriginal++;
             }
+
+            // Normalizing strings is expensive. Only compare text within
+            // the same time window used for matching.
+            bool duplicate = false;
+            for (int j = firstOriginal; j < original.Lines.Count; j++)
+            {
+                LrcLine line = original.Lines[j];
+                TimeSpan delta = line.Timestamp - translation.Timestamp;
+                if (chronological && delta > MergeThreshold) break;
+                if (delta.Duration() <= MergeThreshold
+                    && !string.IsNullOrWhiteSpace(line.Text)
+                    && SameLyricText(line.Text, translation.Text))
+                {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) merged.Lines.Add(translation);
         }
 
         // Stable ordering is required: original first, translation second.
@@ -344,6 +361,13 @@ public sealed partial class LrcDocument
         merged.Lines.AddRange(ordered);
 
         return merged;
+    }
+
+    private static bool IsChronological(List<LrcLine> lines)
+    {
+        for (int i = 1; i < lines.Count; i++)
+            if (lines[i].Timestamp < lines[i - 1].Timestamp) return false;
+        return true;
     }
 
     private static bool SameLyricText(
@@ -550,9 +574,11 @@ public sealed partial class LrcDocument
                 continue;
             }
 
-            TimeSpan start = ParseClock(current);
-            TimeSpan end = i + 1 < marks.Count
-                ? ParseClock(marks[i + 1]) : start;
+            if (!TryParseClock(current, out TimeSpan start))
+                return (EnhancedTimestampRegex().Replace(content, ""), null);
+            TimeSpan end = start;
+            if (i + 1 < marks.Count && !TryParseClock(marks[i + 1], out end))
+                return (EnhancedTimestampRegex().Replace(content, ""), null);
             words.Add(new LrcWord(start, end < start ? start : end, text));
         }
 
@@ -562,18 +588,17 @@ public sealed partial class LrcDocument
             : (EnhancedTimestampRegex().Replace(content, ""), null);
     }
 
-    private static TimeSpan ParseClock(Match time)
+    private static bool TryParseClock(Match time, out TimeSpan value)
     {
-        int minutes = int.Parse(time.Groups[1].Value,
-            CultureInfo.InvariantCulture);
-        int seconds = int.Parse(time.Groups[2].Value,
-            CultureInfo.InvariantCulture);
-        string fraction = time.Groups[3].Value;
-        int millis = int.Parse(fraction, CultureInfo.InvariantCulture)
-            * (fraction.Length == 2 ? 10 : 1);
-        return TimeSpan.FromMinutes(minutes)
-            + TimeSpan.FromSeconds(seconds)
+        value = default;
+        if (!int.TryParse(time.Groups[1].ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture, out int minutes)
+            || !int.TryParse(time.Groups[2].ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture, out int seconds)
+            || !int.TryParse(time.Groups[3].ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture, out int millis))
+            return false;
+        if (time.Groups[3].Length == 2) millis *= 10;
+        value = TimeSpan.FromMinutes(minutes) + TimeSpan.FromSeconds(seconds)
             + TimeSpan.FromMilliseconds(millis);
+        return true;
     }
 
     [GeneratedRegex(@"\[(\d{2,}):(\d{2})\.(\d{2,3})\]", RegexOptions.CultureInvariant)]

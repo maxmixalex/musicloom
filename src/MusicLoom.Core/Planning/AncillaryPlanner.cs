@@ -26,7 +26,7 @@ public static class AncillaryPlanner
                 settings.Path.SourcePlaylistDirectory,
                 settings.Path.SourceDirectory);
         List<CoverPlanEntry> covers = BuildCovers(
-            entries, destinationRoot, artworkPreferences);
+            entries, destinationRoot, artworkPreferences, cancellationToken);
 
         List<PlaylistPlanEntry> playlists = await BuildPlaylistsAsync(
             settings,
@@ -40,9 +40,14 @@ public static class AncillaryPlanner
     private static List<CoverPlanEntry> BuildCovers(
         IReadOnlyList<PlanEntry> entries,
         string destinationRoot,
-        MusicBeeArtworkPreferences artworkPreferences)
+        MusicBeeArtworkPreferences artworkPreferences,
+        CancellationToken cancellationToken)
     {
         List<CoverPlanEntry> covers = [];
+        // Many albums can share one flat MusicBee folder. Scope the listing
+        // to this plan only, so the next scan sees artwork changes.
+        Dictionary<string, IReadOnlyList<string>> imagesByDirectory = new(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
         foreach (IGrouping<string, PlanEntry> group in entries
             .Where(static entry =>
@@ -55,6 +60,7 @@ public static class AncillaryPlanner
                     ?? string.Empty,
                 StringComparer.OrdinalIgnoreCase))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             string albumDirectory = group.Key;
             if (PathsEqual(albumDirectory, destinationRoot))
             {
@@ -66,11 +72,16 @@ public static class AncillaryPlanner
             string sourceDirectory =
                 Path.GetDirectoryName(first.SourcePath)
                 ?? string.Empty;
+            if (!imagesByDirectory.TryGetValue(sourceDirectory, out var images))
+            {
+                images = MusicBeeArtworkResolver.ListImages(sourceDirectory, artworkPreferences);
+                imagesByDirectory.Add(sourceDirectory, images);
+            }
+
             string? cover = null;
-            bool embeddedWins = false;
             foreach (MusicBeeArtworkCandidate candidate in
                 MusicBeeArtworkResolver.Enumerate(
-                    first.SourcePath, metadata, artworkPreferences))
+                    first.SourcePath, metadata, artworkPreferences, images))
             {
                 if (candidate.IsEmbedded)
                 {
@@ -82,7 +93,6 @@ public static class AncillaryPlanner
                     if (group.All(static track =>
                         track.Metadata?.HasEmbeddedArt == true))
                     {
-                        embeddedWins = true;
                         break;
                     }
                     continue;
@@ -90,23 +100,12 @@ public static class AncillaryPlanner
                 cover = candidate.Path;
                 break;
             }
-            // MusicBee's configured Embedded rule is a real priority:
-            // never overwrite an embedded-first album with a sidecar.
-            if (embeddedWins)
-            {
-                // Embedded-first does not mean leaving a stale generated
-                // WMP Folder.jpg replica in the destination. Cleanup is
-                // independent of which source provides the displayed art.
-                AddStaleWmpCoverCleanup(covers, sourceDirectory,
-                    albumDirectory, metadata.HasEmbeddedArt,
-                    albumMissing: string.IsNullOrWhiteSpace(metadata.Album));
-                continue;
-            }
             if (cover is null)
             {
                 AddStaleWmpCoverCleanup(
                     covers,
                     sourceDirectory,
+                    images,
                     albumDirectory,
                     metadata.HasEmbeddedArt,
                     albumMissing:
@@ -133,28 +132,16 @@ public static class AncillaryPlanner
     private static void AddStaleWmpCoverCleanup(
         List<CoverPlanEntry> covers,
         string sourceDirectory,
+        IReadOnlyList<string> images,
         string albumDirectory,
         bool embeddedArtPresent,
         bool albumMissing)
     {
-        if (!Directory.Exists(sourceDirectory)
-            || !Directory.Exists(albumDirectory))
-        {
-            return;
-        }
+        if (images.Count == 0 || !Directory.Exists(albumDirectory)) return;
 
-        string? folderCache =
-            Directory.EnumerateFiles(
-                    sourceDirectory,
-                    "*",
-                    SearchOption.TopDirectoryOnly)
-                .FirstOrDefault(
-                    static path =>
-                        string.Equals(
-                            Path.GetFileNameWithoutExtension(
-                                path),
-                            "Folder",
-                            StringComparison.OrdinalIgnoreCase));
+        string? folderCache = images.FirstOrDefault(path =>
+            string.Equals(Path.GetFileNameWithoutExtension(path), "Folder", StringComparison.OrdinalIgnoreCase)
+            && PathsEqual(Path.GetDirectoryName(path)!, sourceDirectory));
 
         if (folderCache is null
             || !AlbumArtLocator
@@ -173,12 +160,10 @@ public static class AncillaryPlanner
                 "Cover.*",
                 SearchOption.TopDirectoryOnly))
         {
-            if (!FilesHaveSameContent(
-                    folderCache,
-                    destinationCover)
-                && !LooksLikeDirectCopy(
-                    folderCache,
-                    destinationCover))
+            // Only Cover.<image extension> can be a generated replica.
+            // Size and timestamps alone never authorize deletion.
+            if (!MusicBeeArtworkResolver.IsCoverReplica(destinationCover)
+                || !AlbumArtLocator.FilesHaveSameContent(folderCache, destinationCover))
             {
                 continue;
             }
@@ -190,46 +175,6 @@ public static class AncillaryPlanner
                     NeedsWrite: true,
                     DeleteDestination: true));
         }
-    }
-
-    private static bool LooksLikeDirectCopy(
-        string sourcePath,
-        string destinationPath)
-    {
-        FileInfo source =
-            new(sourcePath);
-        FileInfo destination =
-            new(destinationPath);
-
-        return source.Exists
-            && destination.Exists
-            && source.Length
-                == destination.Length
-            && source.LastWriteTimeUtc.Ticks
-                == destination.LastWriteTimeUtc.Ticks;
-    }
-
-    private static bool FilesHaveSameContent(
-        string leftPath,
-        string rightPath)
-    {
-        FileInfo left =
-            new(leftPath);
-        FileInfo right =
-            new(rightPath);
-
-        if (!left.Exists
-            || !right.Exists
-            || left.Length != right.Length)
-        {
-            return false;
-        }
-
-        return File.ReadAllBytes(leftPath)
-            .AsSpan()
-            .SequenceEqual(
-                File.ReadAllBytes(
-                    rightPath));
     }
 
     private static async Task<List<PlaylistPlanEntry>>
@@ -277,7 +222,7 @@ public static class AncillaryPlanner
             IReadOnlyList<string> parsed =
                 PlaylistMapper.ParseM3u(sourceLines);
             IReadOnlyList<string> mapped = PlaylistMapper.Map(
-                parsed,
+                PlaylistMapper.ResolvePaths(parsed, Path.GetDirectoryName(Path.GetFullPath(playlistPath))!),
                 pathMapping,
                 destinationRoot,
                 settings.Path.DestinationPlaylistBase);

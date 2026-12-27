@@ -45,10 +45,19 @@ public sealed class LocalLibraryMaterializer
         CancellationToken cancellationToken = default,
         bool includeAncillary = true)
     {
-        string destinationRoot =
-            Path.GetFullPath(
-                settings.Path.DestinationDirectory);
-        Directory.CreateDirectory(destinationRoot);
+        cancellationToken.ThrowIfCancellationRequested();
+        LibraryPathSafety.Validate(settings);
+        string destinationRoot = Path.GetFullPath(settings.Path.DestinationDirectory);
+        if (plan.ErrorCount != 0 || OutputConflicts.Find(plan.Entries, settings).Count != 0)
+            throw new InvalidDataException("Cannot apply a plan with scan errors or conflicting outputs.");
+
+        foreach (PlanEntry entry in plan.Entries)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if ((entry.NeedsAudioCopy || entry.Status is PlanEntryStatus.Modified or PlanEntryStatus.New)
+                && entry.DestinationPath is not null)
+                LibraryPathSafety.ValidateOutput(destinationRoot, entry.DestinationPath);
+        }
 
         IReadOnlyList<CoverPlanEntry> covers =
             includeAncillary
@@ -61,9 +70,7 @@ public sealed class LocalLibraryMaterializer
 
         // Preserve compatibility for tests/callers that manually construct a
         // track-only plan. Real scans already contain ancillary work.
-        if (includeAncillary
-            && covers.Count == 0
-            && playlists.Count == 0)
+        if (includeAncillary && !plan.AncillaryPlanned)
         {
             AncillaryPlan ancillary =
                 await AncillaryPlanner.BuildAsync(
@@ -95,6 +102,12 @@ public sealed class LocalLibraryMaterializer
                 .Where(static playlist =>
                     playlist.NeedsWrite)
                 .ToArray();
+
+        foreach (var cover in coverWork)
+            LibraryPathSafety.ValidateOutput(destinationRoot, cover.DestinationPath);
+        foreach (var playlist in playlistWork)
+            LibraryPathSafety.ValidateOutput(destinationRoot, playlist.DestinationPath);
+        Directory.CreateDirectory(destinationRoot);
 
         int totalWork =
             trackWork.Length
@@ -157,9 +170,10 @@ public sealed class LocalLibraryMaterializer
                             destinationDirectory);
                     }
 
-                    if (FilesAreIdentical(
-                            entry.SourcePath,
-                            destination))
+                    // A changed quick hash can invalidate equal size + mtime.
+                    // Only a full byte comparison can veto a planned copy.
+                    if (FilesAreIdentical(entry.SourcePath, destination)
+                        && await FileContent.EqualsAsync(entry.SourcePath, destination, token))
                     {
                         Interlocked.Increment(
                             ref skippedTracks);
@@ -213,8 +227,10 @@ public sealed class LocalLibraryMaterializer
             {
                 if (cover.DeleteDestination)
                 {
-                    if (File.Exists(
-                            cover.DestinationPath))
+                    // Revalidate after confirmation in case another program
+                    // replaced the cover while the plan was on screen.
+                    if (MusicBeeArtworkResolver.IsCoverReplica(cover.DestinationPath)
+                        && AlbumArtLocator.FilesHaveSameContent(cover.SourcePath, cover.DestinationPath))
                     {
                         File.Delete(
                             cover.DestinationPath);
@@ -409,7 +425,7 @@ public sealed class LocalLibraryMaterializer
                     Options =
                         FileOptions.Asynchronous
                         | FileOptions.SequentialScan,
-                    BufferSize = 1024 * 1024,
+                    BufferSize = 1,
                 };
 
             FileStreamOptions writeOptions =
@@ -421,7 +437,7 @@ public sealed class LocalLibraryMaterializer
                     Options =
                         FileOptions.Asynchronous
                         | FileOptions.SequentialScan,
-                    BufferSize = 1024 * 1024,
+                    BufferSize = 1,
                     PreallocationSize =
                         source.Length,
                 };
@@ -452,6 +468,7 @@ public sealed class LocalLibraryMaterializer
                 temporaryPath,
                 source.LastAccessTimeUtc);
 
+            cancellationToken.ThrowIfCancellationRequested();
             File.Move(
                 temporaryPath,
                 destinationPath,
@@ -481,6 +498,7 @@ public sealed class LocalLibraryMaterializer
                     encoderShouldEmitUTF8Identifier: false),
                 cancellationToken);
 
+            cancellationToken.ThrowIfCancellationRequested();
             File.Move(
                 temporaryPath,
                 destinationPath,

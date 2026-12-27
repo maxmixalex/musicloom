@@ -597,6 +597,21 @@ internal static class AncillaryPlanningRegression
                 cleanupAncillary.Covers,
                 cleanupAncillary.Playlists);
 
+            // A user may replace a planned deletion before confirming.
+            byte[] replacement = File.ReadAllBytes(wmpFolder);
+            replacement[0] ^= 1;
+            File.WriteAllBytes(staleCover, replacement);
+            File.SetLastWriteTimeUtc(staleCover, File.GetLastWriteTimeUtc(wmpFolder));
+            string unrelatedAudio = Path.ChangeExtension(staleCover, ".mp3");
+            File.Copy(wmpFolder, unrelatedAudio);
+            Equal(0, (await AncillaryPlanner.BuildAsync(cleanupSettings, [wmpEntry])).Covers.Count);
+            Equal(0, (await new LocalLibraryMaterializer()
+                .ApplyAsync(cleanupSettings, cleanupPlan)).DeletedCovers);
+            if (!replacement.SequenceEqual(File.ReadAllBytes(staleCover)))
+                throw new InvalidOperationException("A replacement cover was deleted.");
+            File.Delete(unrelatedAudio);
+            File.Copy(wmpFolder, staleCover, overwrite: true);
+
             LocalMaterializeSummary
                 cleanupSummary =
                     await new LocalLibraryMaterializer()
