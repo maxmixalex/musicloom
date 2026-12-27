@@ -99,7 +99,7 @@ internal sealed class LibraryMcpTools(Func<McpCall, CancellationToken, Task<Json
         {
             string name = field.TrimEnd('!');
             fields[name] = Field(name);
-            if (field.EndsWith('!')) required.Add(name);
+            if (field.EndsWith('!')) required.Add((JsonNode)name);
         }
         return new() { ["type"] = "object", ["properties"] = fields,
             ["required"] = required, ["additionalProperties"] = false };
@@ -110,7 +110,7 @@ internal sealed class LibraryMcpTools(Func<McpCall, CancellationToken, Task<Json
         JsonArray result = new();
         foreach (Tool tool in Tools)
         {
-            result.Add(new JsonObject
+            result.Add((JsonNode)new JsonObject
             {
                 ["name"] = tool.Name, ["description"] = tool.Description, ["inputSchema"] = Schema(tool),
                 ["annotations"] = new JsonObject { ["readOnlyHint"] = !tool.Write,

@@ -47,7 +47,7 @@ internal sealed class LibraryMcpSearch
             if (_recent.Count >= 300) _recent.Remove(_recent.Keys.First());
             string id = Guid.NewGuid().ToString("N");
             _recent.Add(id, c);
-            items.Add(new JsonObject
+            items.Add((JsonNode)new JsonObject
             {
                 ["candidateId"] = id, ["provider"] = provider,
                 ["id"] = c.Netease?.TrackId.ToString() ?? c.Cloud?.Id,

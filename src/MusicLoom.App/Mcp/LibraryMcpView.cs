@@ -77,7 +77,7 @@ internal sealed record LibraryMcpView(string ViewId, McpTrack[] Tracks, McpPlayl
                 break;
             case "get_tracks":
                 JsonArray rows = new();
-                foreach (string id in call.Tracks) rows.Add(Track(Resolve(ViewId, id, Tracks.Length), true));
+                foreach (string id in call.Tracks) rows.Add((JsonNode)Track(Resolve(ViewId, id, Tracks.Length), true));
                 output["tracks"] = rows;
                 break;
             case "list_tracks":
@@ -119,7 +119,7 @@ internal sealed record LibraryMcpView(string ViewId, McpTrack[] Tracks, McpPlayl
     private static void Page(JsonObject output, int[] indices, int offset, int limit, Func<int, JsonObject> get)
     {
         JsonArray items = new();
-        foreach (int index in indices.Skip(offset).Take(limit)) items.Add(get(index));
+        foreach (int index in indices.Skip(offset).Take(limit)) items.Add((JsonNode)get(index));
         output["items"] = items;
         output["total"] = indices.Length;
         output["nextOffset"] = offset < indices.Length - items.Count ? offset + items.Count : null;
