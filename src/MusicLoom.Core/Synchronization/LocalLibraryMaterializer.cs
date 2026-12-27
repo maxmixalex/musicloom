@@ -45,10 +45,24 @@ public sealed class LocalLibraryMaterializer
         CancellationToken cancellationToken = default,
         bool includeAncillary = true)
     {
-        string destinationRoot =
-            Path.GetFullPath(
-                settings.Path.DestinationDirectory);
-        Directory.CreateDirectory(destinationRoot);
+        cancellationToken.ThrowIfCancellationRequested();
+        LibraryPathSafety.Validate(settings);
+        string destinationRoot = Path.GetFullPath(settings.Path.DestinationDirectory);
+        if (plan.ErrorCount != 0 || OutputConflicts.Find(plan.Entries, settings).Count != 0)
+            throw new InvalidDataException("Cannot apply a plan with scan errors or conflicting outputs.");
+
+        foreach (PlanEntry entry in plan.Entries)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if ((entry.NeedsAudioCopy || entry.Status is PlanEntryStatus.Modified or PlanEntryStatus.New)
+                && entry.DestinationPath is not null)
+            {
+                LibraryPathSafety.ValidateOutput(destinationRoot, entry.DestinationPath);
+                // Validate the whole confirmed plan before touching any output.
+                entry.ObservedAudio?.CheckSource(new FileInfo(entry.SourcePath));
+                entry.ObservedAudio?.CheckDestination(entry.DestinationPath);
+            }
+        }
 
         IReadOnlyList<CoverPlanEntry> covers =
             includeAncillary
@@ -61,9 +75,7 @@ public sealed class LocalLibraryMaterializer
 
         // Preserve compatibility for tests/callers that manually construct a
         // track-only plan. Real scans already contain ancillary work.
-        if (includeAncillary
-            && covers.Count == 0
-            && playlists.Count == 0)
+        if (includeAncillary && !plan.AncillaryPlanned)
         {
             AncillaryPlan ancillary =
                 await AncillaryPlanner.BuildAsync(
@@ -95,6 +107,12 @@ public sealed class LocalLibraryMaterializer
                 .Where(static playlist =>
                     playlist.NeedsWrite)
                 .ToArray();
+
+        foreach (var cover in coverWork)
+            LibraryPathSafety.ValidateOutput(destinationRoot, cover.DestinationPath);
+        foreach (var playlist in playlistWork)
+            LibraryPathSafety.ValidateOutput(destinationRoot, playlist.DestinationPath);
+        Directory.CreateDirectory(destinationRoot);
 
         int totalWork =
             trackWork.Length
@@ -157,9 +175,10 @@ public sealed class LocalLibraryMaterializer
                             destinationDirectory);
                     }
 
-                    if (FilesAreIdentical(
-                            entry.SourcePath,
-                            destination))
+                    // A changed quick hash can invalidate equal size + mtime.
+                    // Only a full byte comparison can veto a planned copy.
+                    if (FilesAreIdentical(entry.SourcePath, destination)
+                        && await FileContent.EqualsAsync(entry.SourcePath, destination, token))
                     {
                         Interlocked.Increment(
                             ref skippedTracks);
@@ -169,7 +188,8 @@ public sealed class LocalLibraryMaterializer
                         await AtomicCopyWithTimesAsync(
                             entry.SourcePath,
                             destination,
-                            token);
+                            token,
+                            entry.ObservedAudio);
 
                         Interlocked.Increment(
                             ref copiedTracks);
@@ -213,8 +233,10 @@ public sealed class LocalLibraryMaterializer
             {
                 if (cover.DeleteDestination)
                 {
-                    if (File.Exists(
-                            cover.DestinationPath))
+                    // Revalidate after confirmation in case another program
+                    // replaced the cover while the plan was on screen.
+                    if (MusicBeeArtworkResolver.IsCoverReplica(cover.DestinationPath)
+                        && AlbumArtLocator.FilesHaveSameContent(cover.SourcePath, cover.DestinationPath))
                     {
                         File.Delete(
                             cover.DestinationPath);
@@ -388,10 +410,22 @@ public sealed class LocalLibraryMaterializer
                 == destination.LastWriteTimeUtc.Ticks;
     }
 
+    internal static Task EnsurePrivateAudioAsync(
+        string path, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        // Copy the current target (including its existing tags) to a sibling
+        // and replace only this name, leaving all other links untouched.
+        return File.Exists(path) && !AudioFileLinks.IsSingleLink(path)
+            ? AtomicCopyWithTimesAsync(path, path, cancellationToken)
+            : Task.CompletedTask;
+    }
+
     private static async Task AtomicCopyWithTimesAsync(
         string sourcePath,
         string destinationPath,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        AudioObservation? observedAudio = null)
     {
         FileInfo source = new(sourcePath);
         string temporaryPath =
@@ -409,7 +443,7 @@ public sealed class LocalLibraryMaterializer
                     Options =
                         FileOptions.Asynchronous
                         | FileOptions.SequentialScan,
-                    BufferSize = 1024 * 1024,
+                    BufferSize = 1,
                 };
 
             FileStreamOptions writeOptions =
@@ -421,7 +455,7 @@ public sealed class LocalLibraryMaterializer
                     Options =
                         FileOptions.Asynchronous
                         | FileOptions.SequentialScan,
-                    BufferSize = 1024 * 1024,
+                    BufferSize = 1,
                     PreallocationSize =
                         source.Length,
                 };
@@ -452,10 +486,13 @@ public sealed class LocalLibraryMaterializer
                 temporaryPath,
                 source.LastAccessTimeUtc);
 
+            cancellationToken.ThrowIfCancellationRequested();
+            observedAudio?.CheckSource(new FileInfo(sourcePath));
+            observedAudio?.CheckDestination(destinationPath);
             File.Move(
                 temporaryPath,
                 destinationPath,
-                overwrite: true);
+                overwrite: observedAudio is not { DestinationLength: null });
         }
         finally
         {
@@ -481,6 +518,7 @@ public sealed class LocalLibraryMaterializer
                     encoderShouldEmitUTF8Identifier: false),
                 cancellationToken);
 
+            cancellationToken.ThrowIfCancellationRequested();
             File.Move(
                 temporaryPath,
                 destinationPath,

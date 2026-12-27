@@ -21,7 +21,12 @@ public static class AtlTrackInspector
     static AtlTrackInspector()
     {
         ATL.Settings.DisplayValueSeparator = ';';
+        // ATL allocates several buffers per tag pass, even for tiny files.
+        // Set it once before the first read, never toggle it between tracks.
+        ATL.Settings.FileBufferSize = 8192;
     }
+
+    internal static Track Open(string path) => new(path);
 
     public static double ReadDurationMs(
         string path)
@@ -35,6 +40,12 @@ public static class AtlTrackInspector
     {
         Track track = new(path);
         return ReadLyrics(track);
+    }
+
+    public static byte[]? ReadArtwork(string path)
+    {
+        var track = Open(path);
+        return track.EmbeddedPictures.Count > 0 ? track.EmbeddedPictures[0].PictureData : null;
     }
 
     public static TrackInspection Read(string path)
@@ -61,7 +72,7 @@ public static class AtlTrackInspector
                 == track.CodecFamily);
     }
 
-    private static string? ReadLyrics(Track track)
+    internal static string? ReadLyrics(Track track)
     {
         foreach (LyricsInfo lyrics in track.Lyrics)
         {

@@ -23,11 +23,91 @@ public sealed partial class LrcDocument
             return document;
         }
 
-        foreach (string rawLine in text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        ReadOnlySpan<char> input = text;
+        foreach (Range range in input.SplitAny("\r\n"))
         {
-            string line = rawLine.Trim();
-            if (line.Length == 0)
+            ReadOnlySpan<char> row = input[range].Trim();
+            if (row.IsEmpty) continue;
+
+            // Most LRC rows have a single leading timestamp. Parse that
+            // shape without MatchCollection, captured groups or Replace.
+            // Leave arbitrary placements, metadata and multiple tags to the
+            // general parser, which also handles malformed input.
+            if (TryReadLeadingTime(row, out TimeSpan timestampValue, out int start))
             {
+                string payload = row[start..].Trim().ToString();
+                var (content, enhanced) = ParseEnhancedWords(payload);
+                document.Lines.Add(new LrcLine(timestampValue, content, enhanced));
+                continue;
+            }
+
+            string line = row.ToString();
+            // MusicLoom's private, base64-encoded ruby extension is stored
+            // ONLY in the canonical cache. Generic LRC output omits it.
+            // It belongs to the immediately preceding enhanced word line.
+            if (line.StartsWith("[ml-ruby:", StringComparison.Ordinal)
+                && line.EndsWith(']'))
+            {
+                if (document.Lines.Count > 0
+                    && document.Lines[^1].Words is { Count: > 0 } previous)
+                {
+                    try
+                    {
+                        byte[] encoded = Convert.FromBase64String(line[9..^1]);
+                        // JsonDocument is trim/NativeAOT-safe: avoid the
+                        // reflection-based JsonSerializer overloads here.
+                        using var metadata = System.Text.Json.JsonDocument.Parse(encoded);
+                        if (metadata.RootElement.ValueKind
+                            == System.Text.Json.JsonValueKind.Array)
+                        {
+                            string?[] annotations = metadata.RootElement
+                                .EnumerateArray()
+                                .Select(static value => value.ValueKind
+                                    == System.Text.Json.JsonValueKind.String
+                                        ? value.GetString() : null)
+                                .ToArray();
+                            if (annotations.Length == previous.Count
+                                && annotations.Length <= 256)
+                            {
+                                LrcLine last = document.Lines[^1];
+                                document.Lines[^1] = last with
+                                {
+                                    Words = previous.Select((word, i) =>
+                                        word with { Ruby = annotations[i] }).ToArray(),
+                                };
+                            }
+                        }
+                    }
+                    catch (FormatException) { }
+                    catch (System.Text.Json.JsonException) { }
+                }
+                continue;
+            }
+
+            // A whole-line reading has no trustworthy per-word alignment.
+            // Preserve it above the original lyric rather than fabricating
+            // karaoke timestamps or adding it as a translation row.
+            if (line.StartsWith("[ml-romaji:", StringComparison.Ordinal)
+                && line.EndsWith(']'))
+            {
+                if (document.Lines.Count > 0)
+                {
+                    try
+                    {
+                        string value = Encoding.UTF8.GetString(
+                            Convert.FromBase64String(
+                                line["[ml-romaji:".Length..^1]));
+                        if (!string.IsNullOrWhiteSpace(value))
+                        {
+                            LrcLine previous = document.Lines[^1];
+                            document.Lines[^1] = previous with
+                            {
+                                Romanization = value,
+                            };
+                        }
+                    }
+                    catch (FormatException) { }
+                }
                 continue;
             }
 
@@ -49,23 +129,14 @@ public sealed partial class LrcDocument
                 ParseEnhancedWords(lyricText);
             foreach (Match timestamp in timestamps)
             {
-                int minutes = int.Parse(timestamp.Groups[1].Value, CultureInfo.InvariantCulture);
-                int seconds = int.Parse(timestamp.Groups[2].Value, CultureInfo.InvariantCulture);
-                string fraction = timestamp.Groups[3].Value;
-                int milliseconds = fraction.Length == 3
-                    ? int.Parse(fraction, CultureInfo.InvariantCulture)
-                    : int.Parse(fraction, CultureInfo.InvariantCulture) * 10;
-
-                document.Lines.Add(new LrcLine(
-                    TimeSpan.FromMinutes(minutes)
-                    + TimeSpan.FromSeconds(seconds)
-                    + TimeSpan.FromMilliseconds(milliseconds),
-                    plainText, words));
+                if (TryParseClock(timestamp, out var time))
+                    document.Lines.Add(new LrcLine(time, plainText, words));
             }
         }
 
         // Preserve input order when the original and a translation share the
         // same timestamp. List.Sort is unstable and can swap those roles.
+        if (IsChronological(document.Lines)) return document;
         LrcLine[] ordered = document.Lines
             .OrderBy(static line => line.Timestamp)
             .ToArray();
@@ -84,9 +155,9 @@ public sealed partial class LrcDocument
         {
             if (string.Equals(key, "offset",
                     StringComparison.OrdinalIgnoreCase)
-                && long.TryParse(value, System.Globalization.NumberStyles.Integer,
+                && int.TryParse(value, System.Globalization.NumberStyles.Integer,
                     System.Globalization.CultureInfo.InvariantCulture,
-                    out long parsedOffset))
+                    out int parsedOffset))
             {
                 // Normalize an existing LRC offset into timestamps exactly
                 // once, rather than double-applying it in the output player.
@@ -97,8 +168,16 @@ public sealed partial class LrcDocument
         }
         TimeSpan shift = TimeSpan.FromMilliseconds(
             (double)offsetMilliseconds + inheritedOffset);
+        result.Lines.EnsureCapacity(source.Lines.Count);
         foreach (LrcLine line in source.Lines)
         {
+            if (shift == TimeSpan.Zero && line.Timestamp >= TimeSpan.Zero && line.Words is null)
+            {
+                // Plain lines contain only immutable data. Retain independent
+                // collections so callers may edit either document safely.
+                result.Lines.Add(line);
+                continue;
+            }
             TimeSpan timestamp = line.Timestamp + shift;
             result.Lines.Add(line with
             {
@@ -135,6 +214,9 @@ public sealed partial class LrcDocument
         bool[] usedTranslations =
             new bool[translated.Lines.Count];
 
+        // Parsed LRCs are sorted. Keep the old search semantics for callers
+        // that assemble an out-of-order document by hand.
+        bool chronological = IsChronological(original.Lines) && IsChronological(translated.Lines);
         int searchStart = 0;
 
         for (int originalIndex = 0;
@@ -146,13 +228,6 @@ public sealed partial class LrcDocument
                 original.Lines[
                     originalIndex];
 
-            LrcLine? nextOriginal =
-                original.Lines
-                    .Skip(originalIndex + 1)
-                    .FirstOrDefault(static line =>
-                        !string.IsNullOrWhiteSpace(line.Text)
-                        && !LooksLikeCreditLine(line.Text));
-
             merged.Lines.Add(originalLine);
 
             // Credits, headers and deliberately empty timing markers have
@@ -162,6 +237,25 @@ public sealed partial class LrcDocument
                 || LooksLikeCreditLine(originalLine.Text))
             {
                 continue;
+            }
+
+            LrcLine? nextOriginal = null;
+            for (int next = originalIndex + 1; next < original.Lines.Count; next++)
+            {
+                LrcLine candidate = original.Lines[next];
+                if (string.IsNullOrWhiteSpace(candidate.Text) || LooksLikeCreditLine(candidate.Text))
+                    continue;
+                nextOriginal = candidate;
+                break;
+            }
+
+            // An expired translation cannot match any later original. It
+            // still participates in the unmatched-line pass below.
+            if (chronological)
+            {
+                while (searchStart < translated.Lines.Count
+                    && originalLine.Timestamp - translated.Lines[searchStart].Timestamp > MergeThreshold)
+                    searchStart++;
             }
 
             int bestIndex = -1;
@@ -248,23 +342,35 @@ public sealed partial class LrcDocument
                 bestIndex + 1;
         }
 
-        for (int i = 0;
-            i < translated.Lines.Count;
-            i++)
+        int firstOriginal = 0;
+        for (int i = 0; i < translated.Lines.Count; i++)
         {
-            if (!usedTranslations[i]
-                && !string.IsNullOrWhiteSpace(
-                    translated.Lines[i].Text)
-                && !original.Lines.Any(source =>
-                    !string.IsNullOrWhiteSpace(source.Text)
-                    && SameLyricText(
-                        source.Text,
-                        translated.Lines[i].Text)
-                    && (source.Timestamp - translated.Lines[i].Timestamp)
-                        .Duration() <= MergeThreshold))
+            LrcLine translation = translated.Lines[i];
+            if (usedTranslations[i] || string.IsNullOrWhiteSpace(translation.Text)) continue;
+            if (chronological)
             {
-                merged.Lines.Add(translated.Lines[i]);
+                while (firstOriginal < original.Lines.Count
+                    && translation.Timestamp - original.Lines[firstOriginal].Timestamp > MergeThreshold)
+                    firstOriginal++;
             }
+
+            // Normalizing strings is expensive. Only compare text within
+            // the same time window used for matching.
+            bool duplicate = false;
+            for (int j = firstOriginal; j < original.Lines.Count; j++)
+            {
+                LrcLine line = original.Lines[j];
+                TimeSpan delta = line.Timestamp - translation.Timestamp;
+                if (chronological && delta > MergeThreshold) break;
+                if (delta.Duration() <= MergeThreshold
+                    && !string.IsNullOrWhiteSpace(line.Text)
+                    && SameLyricText(line.Text, translation.Text))
+                {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) merged.Lines.Add(translation);
         }
 
         // Stable ordering is required: original first, translation second.
@@ -275,6 +381,13 @@ public sealed partial class LrcDocument
         merged.Lines.AddRange(ordered);
 
         return merged;
+    }
+
+    private static bool IsChronological(List<LrcLine> lines)
+    {
+        for (int i = 1; i < lines.Count; i++)
+            if (lines[i].Timestamp < lines[i - 1].Timestamp) return false;
+        return true;
     }
 
     private static bool SameLyricText(
@@ -378,25 +491,87 @@ public sealed partial class LrcDocument
                 ],
                 StringComparer.OrdinalIgnoreCase);
 
-    public override string ToString()
+    public override string ToString() => Serialize(includeRuby: true);
+
+    /// <summary>
+    /// Standard LRC for destination sidecars and audio tags. Internal ruby
+    /// annotations do not leak into players that cannot interpret them.
+    /// </summary>
+    public string ToStandardLrcString() => Serialize(includeRuby: false);
+
+    /// <summary>
+    /// Materialize human-readable romanization as separately timestamped
+    /// LRC rows ONLY when the user opts into target synchronization.
+    /// Canonical lyrics, their ruby annotations and the database remain
+    /// unchanged, and normal exports never leak MusicLoom private tags.
+    /// </summary>
+    public LrcDocument ForSynchronization(bool includeRomanization)
     {
-        StringBuilder builder = new();
+        if (!includeRomanization) return this;
+        LrcDocument output = new();
         foreach ((string key, string value) in Metadata)
+            output.Metadata[key] = value;
+        foreach (LrcLine line in Lines)
         {
-            builder.Append('[').Append(key).Append(':').Append(value).Append("]\n");
+            output.Lines.Add(line);
+            string? reading = line.Romanization;
+            if (string.IsNullOrWhiteSpace(reading)
+                && line.Words is { Count: > 0 } words
+                && words.Any(static word => !string.IsNullOrWhiteSpace(word.Ruby)))
+            {
+                reading = string.Join(" ", words
+                    .Select(static word => word.Ruby?.Trim())
+                    .Where(static word => !string.IsNullOrWhiteSpace(word)));
+            }
+            if (!string.IsNullOrWhiteSpace(reading))
+                output.Lines.Add(new LrcLine(line.Timestamp, reading));
         }
+        return output;
+    }
+
+    private string Serialize(bool includeRuby)
+    {
+        StringBuilder builder = new(16 + 32 * Math.Min(2048, Lines.Count));
+        foreach ((string key, string value) in Metadata)
+            builder.Append('[').Append(key).Append(':').Append(value).Append("]\n");
 
         foreach (LrcLine line in Lines)
         {
-            builder.Append(line).Append('\n');
+            line.AppendTo(builder);
+            builder.Append('\n');
+            if (includeRuby && line.Words is { Count: > 0 and <= 256 } words
+                && words.Any(static word => !string.IsNullOrWhiteSpace(word.Ruby)))
+            {
+                using MemoryStream buffer = new();
+                using (var writer = new System.Text.Json.Utf8JsonWriter(buffer))
+                {
+                    writer.WriteStartArray();
+                    foreach (LrcWord word in words)
+                    {
+                        if (word.Ruby is null) writer.WriteNullValue();
+                        else writer.WriteStringValue(word.Ruby);
+                    }
+                    writer.WriteEndArray();
+                    writer.Flush();
+                }
+                string marker = Convert.ToBase64String(buffer.ToArray());
+                builder.Append("[ml-ruby:").Append(marker).Append("]\n");
+            }
+            if (includeRuby && !string.IsNullOrWhiteSpace(line.Romanization))
+            {
+                string marker = Convert.ToBase64String(
+                    Encoding.UTF8.GetBytes(line.Romanization));
+                builder.Append("[ml-romaji:").Append(marker).Append("]\n");
+            }
         }
-
-        return builder.ToString().TrimEnd('\n');
+        while (builder.Length > 0 && builder[^1] == '\n') builder.Length--;
+        return builder.ToString();
     }
 
     private static (string Text, IReadOnlyList<LrcWord>? Words)
         ParseEnhancedWords(string content)
     {
+        if (!content.Contains('<')) return (content, null);
         MatchCollection marks = EnhancedTimestampRegex().Matches(content);
         if (marks.Count == 0)
         {
@@ -422,9 +597,11 @@ public sealed partial class LrcDocument
                 continue;
             }
 
-            TimeSpan start = ParseClock(current);
-            TimeSpan end = i + 1 < marks.Count
-                ? ParseClock(marks[i + 1]) : start;
+            if (!TryParseClock(current, out TimeSpan start))
+                return (EnhancedTimestampRegex().Replace(content, ""), null);
+            TimeSpan end = start;
+            if (i + 1 < marks.Count && !TryParseClock(marks[i + 1], out end))
+                return (EnhancedTimestampRegex().Replace(content, ""), null);
             words.Add(new LrcWord(start, end < start ? start : end, text));
         }
 
@@ -434,18 +611,46 @@ public sealed partial class LrcDocument
             : (EnhancedTimestampRegex().Replace(content, ""), null);
     }
 
-    private static TimeSpan ParseClock(Match time)
+    private static bool TryReadLeadingTime(ReadOnlySpan<char> row, out TimeSpan time, out int start)
     {
-        int minutes = int.Parse(time.Groups[1].Value,
-            CultureInfo.InvariantCulture);
-        int seconds = int.Parse(time.Groups[2].Value,
-            CultureInfo.InvariantCulture);
-        string fraction = time.Groups[3].Value;
-        int millis = int.Parse(fraction, CultureInfo.InvariantCulture)
-            * (fraction.Length == 2 ? 10 : 1);
-        return TimeSpan.FromMinutes(minutes)
-            + TimeSpan.FromSeconds(seconds)
+        time = default;
+        start = 0;
+        if (row.Length < 10 || row[0] != '[' || row[1..].Contains('[')) return false;
+        int colon = row.IndexOf(':');
+        if (colon < 3 || colon > row.Length - 7 || row[colon + 3] != '.') return false;
+        int digits = row[colon + 6] == ']' ? 2 : 3;
+        int end = colon + 4 + digits;
+        if (end >= row.Length || row[end] != ']') return false;
+        // int.TryParse accepts trailing NULs. Require the same ASCII digits
+        // as the timestamp groups accepted by the invariant integer parser.
+        ReadOnlySpan<char> minutes = row[1..colon];
+        ReadOnlySpan<char> seconds = row.Slice(colon + 1, 2);
+        ReadOnlySpan<char> fraction = row.Slice(colon + 4, digits);
+        if (minutes.ContainsAnyExceptInRange('0', '9')
+            || seconds.ContainsAnyExceptInRange('0', '9')
+            || fraction.ContainsAnyExceptInRange('0', '9')
+            || !int.TryParse(minutes, NumberStyles.None, CultureInfo.InvariantCulture, out int m))
+            return false;
+
+        int s = (seconds[0] - '0') * 10 + (seconds[1] - '0');
+        int ms = (fraction[0] - '0') * 100 + (fraction[1] - '0') * 10
+            + (digits == 3 ? fraction[2] - '0' : 0);
+        time = TimeSpan.FromTicks((m * 60_000L + s * 1000 + ms) * TimeSpan.TicksPerMillisecond);
+        start = end + 1;
+        return true;
+    }
+
+    private static bool TryParseClock(Match time, out TimeSpan value)
+    {
+        value = default;
+        if (!int.TryParse(time.Groups[1].ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture, out int minutes)
+            || !int.TryParse(time.Groups[2].ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture, out int seconds)
+            || !int.TryParse(time.Groups[3].ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture, out int millis))
+            return false;
+        if (time.Groups[3].Length == 2) millis *= 10;
+        value = TimeSpan.FromMinutes(minutes) + TimeSpan.FromSeconds(seconds)
             + TimeSpan.FromMilliseconds(millis);
+        return true;
     }
 
     [GeneratedRegex(@"\[(\d{2,}):(\d{2})\.(\d{2,3})\]", RegexOptions.CultureInvariant)]
@@ -462,38 +667,43 @@ public sealed partial class LrcDocument
 /// Word timing is optional; the canonical plain line remains in Text.
 /// Enhanced LRC serializes each word's absolute start and a final end tag.
 /// </summary>
-public sealed record LrcWord(TimeSpan Start, TimeSpan End, string Text);
+public sealed record LrcWord(TimeSpan Start, TimeSpan End, string Text,
+    string? Ruby = null);
 
 public sealed record LrcLine(
     TimeSpan Timestamp,
     string Text,
-    IReadOnlyList<LrcWord>? Words = null)
+    IReadOnlyList<LrcWord>? Words = null,
+    string? Romanization = null)
 {
     public override string ToString()
     {
-        string prefix = FormatTag(Timestamp, '[', ']');
-        if (Words is not { Count: > 0 })
-        {
-            return prefix + Text;
-        }
-
-        StringBuilder enhanced = new(prefix);
-        foreach (LrcWord word in Words)
-        {
-            enhanced.Append(FormatTag(word.Start, '<', '>'));
-            enhanced.Append(word.Text);
-        }
-        enhanced.Append(FormatTag(Words[^1].End, '<', '>'));
-        return enhanced.ToString();
+        StringBuilder builder = new();
+        AppendTo(builder);
+        return builder.ToString();
     }
 
-    private static string FormatTag(TimeSpan time, char left, char right)
+    internal void AppendTo(StringBuilder builder)
+    {
+        AppendTag(builder, Timestamp, '[', ']');
+        if (Words is not { Count: > 0 })
+        {
+            builder.Append(Text);
+            return;
+        }
+
+        foreach (LrcWord word in Words)
+        {
+            AppendTag(builder, word.Start, '<', '>');
+            builder.Append(word.Text);
+        }
+        AppendTag(builder, Words[^1].End, '<', '>');
+    }
+
+    private static void AppendTag(StringBuilder builder, TimeSpan time, char left, char right)
     {
         long value = Math.Max(0, (long)time.TotalMilliseconds);
-        long minutes = value / 60_000;
-        long seconds = value / 1_000 % 60;
-        long milliseconds = value % 1_000;
-        return FormattableString.Invariant(
-            $"{left}{minutes:00}:{seconds:00}.{milliseconds:000}{right}");
+        builder.Append(CultureInfo.InvariantCulture,
+            $"{left}{value / 60_000:D2}:{value / 1_000 % 60:D2}.{value % 1_000:D3}{right}");
     }
 }

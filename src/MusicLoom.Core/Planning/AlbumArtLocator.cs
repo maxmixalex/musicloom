@@ -254,7 +254,7 @@ public static class AlbumArtLocator
                 | FileAttributes.System))
         != 0;
 
-    private static bool FilesHaveSameContent(
+    internal static bool FilesHaveSameContent(
         string leftPath,
         string rightPath)
     {

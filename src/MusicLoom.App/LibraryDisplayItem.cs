@@ -76,7 +76,8 @@ internal sealed class LibraryDisplayItem : INotifyPropertyChanged
             ? Artist
             : $"{Artist} · {Album}";
 
-    public string SearchText =>
+    private string? _searchText;
+    public string SearchText => _searchText ??=
         $"{Title}\n{Artist}\n{Album}\n{RelativePath}\n" +
         $"{Entry.SourcePath}\n{Entry.DestinationPath}\n{Entry.Detail}";
 
@@ -213,6 +214,8 @@ internal sealed class LibraryDisplayItem : INotifyPropertyChanged
         PlanEntry entry)
     {
         Entry = entry;
+        _searchText = null;
+        OnPropertyChanged(nameof(SearchText));
         OnPropertyChanged(
             nameof(Entry));
     }

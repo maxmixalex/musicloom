@@ -12,11 +12,35 @@ using MusicLoom.Netease;
 
 List<(string Name, Action Test)> tests =
 [
+    ("MCP authenticates HTTP requests, negotiates versions and isolates tool permissions", McpAndArtworkRegression.Transport),
+    ("MCP query snapshots preserve order, warnings, paging and reject stale IDs", McpAndArtworkRegression.Queries),
+    ("MCP expires only the oldest search results across repeated batches", McpAndArtworkRegression.CandidateExpiry),
+    ("Demand thumbnails share images, bound concurrency and preserve per-track fallback", McpAndArtworkRegression.Covers),
+    ("Lyrics indexes preserve Unicode blanks and legacy update tokens", SyncEdgeCases.LyricsHeaders),
+    ("Replacing the backup cannot truncate hard-linked source audio", SyncExecutorRegression.BackupLinks),
+    ("Checkpoint failures are not reported as per-track errors", SyncExecutorRegression.CheckpointFailure),
+    ("A scan cannot replace newer manual lyrics or a clear", SyncEdgeCases.ConcurrentLyrics),
+    ("A stale audio plan cannot overwrite a new destination or changed source", SyncEdgeCases.StalePlan),
+    ("Warm UI snapshots skip untouched tracks and roll back failed changes", SyncEdgeCases.UiSnapshot),
+    ("Quick probes preserve legacy samples at block boundaries", SyncEdgeCases.HashBoundaries),
+    ("Existing identical LRC removal queues repair without recopy", SyncExecutorRegression.ExistingSidecar),
+    ("A failed lyrics-only rewrite invalidates a previously successful recipe", SyncExecutorRegression.RetryExisting),
+    ("Output links and stale paths cannot write into source", SyncEdgeCases.Paths),
+    ("Duplicate audio and sidecar outputs cannot silently overwrite each other", SyncEdgeCases.Collisions),
+    ("Missing sidecars and romanization changes only reschedule lyrics", SyncEdgeCases.Sidecars),
+    ("Same-stamp tag edits and reversions invalidate cached lyrics", SyncEdgeCases.TagEdits),
+    ("Relative MusicBee playlists preserve order and duplicates", SyncEdgeCases.Playlists),
+    ("SQLite checkpoints only write changed tracks and recover from rollback", SyncEdgeCases.Checkpoints),
+    ("A cancelled or temporarily locked source is not treated as valid metadata", SyncEdgeCases.Cancellation),
     ("AFP zero vector matches original WASM", FingerprintZeroVector),
     ("AFP fixed PCM peak positions match original WASM", FingerprintFixedPcm),
+    ("Malformed LRC clocks do not discard the rest of a document", MalformedLyrics),
     ("LRC parser preserves repeated timestamps", LrcRepeatedTimestamps),
     ("LRC timing offsets do not modify canonical lyrics", LyricsOffsetRegression.Run),
     ("Cloud lyric providers parse search and lyric payloads", CloudLyricsProviderRegression.Run),
+    ("Anonymous-only Migu provider and legacy record migration", ExternalProviderIntegrationRegression.Run),
+    ("QQ/KuGou remote preview URLs respect provider grants", CloudAudioPreviewRegression.Run),
+    ("QQ and KuGou matches persist independently with durable explicit empty states", ProviderMatchPersistenceRegression.Run),
     ("Unofficial QQ/KRC encrypted word timings and client requests", TimedLyricsRegression.Run),
     ("Experimental KuGou PCM recognition signs binary samples", KugouAudioRecognitionRegression.Run),
     ("LRC merge aligns translations within 200 ms", LrcMerge),
@@ -29,7 +53,11 @@ List<(string Name, Action Test)> tests =
     ("Scanning resolves canonical embedded/local/NetEase lyrics", LibraryLyricsIndexerRegression.Run),
     ("NetEase candidate ranking balances duration and metadata", NeteaseCandidateRanking),
     ("Auto-matching skips already checked unchanged audio", AutoMatchEligibilityRegression.Run),
+    ("QQ metadata search prefetch deduplicates requests and bounds concurrency", ProviderMetadataSearchPrefetchRegression.Run),
+    ("Four-source recognition respects concurrency and commits in order", BoundedMatchWorkQueueRegression.Run),
     ("Match confirmation and clearing immediately reconcile row status", MatchActionStatusRegression.Run),
+    ("All providers share review/warning semantics without changing confirmed flags",
+        ProviderMatchReviewPolicyRegression.Run),
     ("Clipboard busy errors use bounded asynchronous retries", ClipboardAccessRetryRegression.Run),
     ("Library layout keeps legacy artist/album behavior", Layout),
     ("M3U parser ignores extended-M3U comments", PlaylistParsing),
@@ -45,6 +73,7 @@ List<(string Name, Action Test)> tests =
     ("Recipe and destination changes reuse cached metadata correctly", RecipeStateRegression.Run),
     ("Transactional sync persists nonfatal outcomes and retries failures", SyncExecutorRegression.Run),
     ("Live sync rejects recursive source/destination layouts", LibraryPathSafetyRegression.Run),
+    ("MusicBee ordered artwork retrieval wins over embedded and cached covers", MusicBeeArtworkRegression.Run),
     ("Cover and playlist-only changes remain actionable", AncillaryPlanningRegression.Run),
     ("Destination drift is rematerialized without touching source metadata", DestinationDriftRegression.Run),
     ("State recovery and materialization failures are isolated", ResilienceRegression.Run),
@@ -69,6 +98,20 @@ foreach ((string name, Action test) in tests)
 
 Console.WriteLine($"{tests.Count - failed}/{tests.Count} tests passed");
 return failed == 0 ? 0 : 1;
+
+static void MalformedLyrics()
+{
+    LrcDocument text = LrcDocument.Parse("""
+        [offset:9223372036854775807]
+        [999999999999999999:00.00]corrupt
+        [00:01.00]<999999999999999999:00.00>first
+        [00:02.30]second
+        """);
+    LrcDocument shifted = LrcDocument.Shift(text, 0);
+    Equal(2, shifted.Lines.Count);
+    Equal("first", shifted.Lines[0].Text);
+    Equal(TimeSpan.FromMilliseconds(2300), shifted.Lines[1].Timestamp);
+}
 
 static void FingerprintZeroVector()
 {

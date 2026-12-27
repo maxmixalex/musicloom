@@ -24,9 +24,13 @@ public static class LibraryPathSafety
             Normalize(settings.Path.SourceDirectory);
         string destination =
             Normalize(settings.Path.DestinationDirectory);
-        StringComparison comparison =
-            PathComparison;
+        ValidateRoots(source, destination);
+        ValidateRoots(ResolveDirectory(source), ResolveDirectory(destination));
+    }
 
+    private static void ValidateRoots(string source, string destination)
+    {
+        StringComparison comparison = PathComparison;
         if (string.Equals(
                 source,
                 destination,
@@ -66,8 +70,18 @@ public static class LibraryPathSafety
         string source =
             Normalize(settings.Path.SourceDirectory);
         string state = Path.GetFullPath(statePath);
-        StringComparison comparison =
-            PathComparison;
+        ValidateStateLocation(source, state);
+        if (new FileInfo(state).LinkTarget is not null)
+            throw new InvalidDataException("Incremental state must not be a symbolic link.");
+        string? parent = Path.GetDirectoryName(state);
+        if (parent is not null)
+            ValidateStateLocation(ResolveDirectory(source),
+                Path.Combine(ResolveDirectory(parent), Path.GetFileName(state)));
+    }
+
+    private static void ValidateStateLocation(string source, string state)
+    {
+        StringComparison comparison = PathComparison;
 
         if (string.Equals(
                 state,
@@ -81,6 +95,39 @@ public static class LibraryPathSafety
         }
     }
 
+    // GetFullPath only resolves lexical components. Follow existing links
+    // in either root, including a linked parent of a not-yet-created target.
+    private static string ResolveDirectory(string path, int hops = 0)
+    {
+        if (hops > 40) throw new InvalidDataException("Too many directory links.");
+        DirectoryInfo directory = new(path);
+        if (directory.Parent is null) return directory.FullName;
+        string parent = ResolveDirectory(directory.Parent.FullName, hops);
+        string resolved = Path.Combine(parent, directory.Name);
+        if (new DirectoryInfo(resolved).LinkTarget is not string link) return resolved;
+        return ResolveDirectory(Normalize(Path.GetFullPath(link, parent)), hops + 1);
+    }
+
+    // Never follow a link beneath the output root into another collection
+    // when editing tags, copying a file or cleaning up a previous path.
+    internal static void ValidateOutput(string root, string path)
+    {
+        string full = Normalize(path);
+        string boundary = Normalize(root);
+        if (!IsInside(full, boundary, PathComparison))
+            throw new InvalidDataException($"Output path is outside the destination library: {path}");
+        if (new FileInfo(full).LinkTarget is not null)
+            throw new InvalidDataException($"Output is a symbolic link: {path}");
+
+        for (DirectoryInfo? parent = Directory.GetParent(full);
+             parent is not null && !string.Equals(parent.FullName, boundary, PathComparison);
+             parent = parent.Parent)
+        {
+            if (parent.LinkTarget is not null)
+                throw new InvalidDataException($"Output directory is a link: {parent.FullName}");
+        }
+    }
+
     private static StringComparison PathComparison =>
         OperatingSystem.IsWindows()
             ? StringComparison.OrdinalIgnoreCase
@@ -91,9 +138,8 @@ public static class LibraryPathSafety
         string parent,
         StringComparison comparison)
     {
-        string prefix =
-            Path.TrimEndingDirectorySeparator(parent)
-            + Path.DirectorySeparatorChar;
+        string prefix = Path.EndsInDirectorySeparator(parent)
+            ? parent : parent + Path.DirectorySeparatorChar;
         return candidate.StartsWith(prefix, comparison);
     }
 

@@ -4,18 +4,47 @@ using MusicLoom.Core.Lyrics;
 
 namespace MusicLoom.App;
 
+// Indexing, filtering and bulk matching only need provenance and freshness.
+// Keep lyric bodies in SQLite until a track actually needs one.
+internal sealed record LibraryLyricsHeader(
+    LibraryLyricsOrigin Origin, bool HasLyrics, long? SongId, string SourceSignature, string StoredTimestamp)
+{
+    // Keep the exact SQLite token for conditional writes, including older UTC formats.
+    public DateTimeOffset UpdatedAt => DateTimeOffset.Parse(
+        StoredTimestamp, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+
+    public static LibraryLyricsHeader From(LibraryLyricsRecord record) =>
+        new(record.Origin, record.HasLyrics, record.SongId, record.SourceSignature,
+            record.UpdatedAt.ToString("O", CultureInfo.InvariantCulture));
+}
+
+internal sealed record RemoteLyricsHeader(long SongId, bool HasLyrics, DateTimeOffset FetchedAt, int MergeVersion);
+internal readonly record struct IndexedLyricsUpdate(LibraryLyricsRecord Record, LibraryLyricsHeader? Expected);
+
 /// <summary>
-/// Canonical remote lyrics. This table intentionally survives SaveAsync's
-/// full rewrite of sync_tracks and keeps lyrics when the destination is absent.
+/// Canonical remote lyrics survive checkpoints of sync_tracks, even when
+/// the destination is absent.
 /// </summary>
 internal sealed class SqliteLyricsCache :
     ITrackLyricsCache, ILibraryLyricsCache, ILyricsOffsetStore
 {
     private readonly string _databasePath;
+    private readonly string _connectionString;
+    private long _schemaVersion = -1;
+
+    // SQLite GLOB can stop at the first non-whitespace character. Match
+    // String.IsNullOrWhiteSpace, including Unicode spacing used in LRCs.
+    private const string NonBlank = "*[^\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*";
 
     public SqliteLyricsCache(string databasePath)
     {
         _databasePath = databasePath;
+        _connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = databasePath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Cache = SqliteCacheMode.Default,
+        }.ToString();
     }
 
     public async Task<CachedTrackLyrics?> GetAsync(
@@ -149,8 +178,10 @@ internal sealed class SqliteLyricsCache :
                         source_signature = excluded.source_signature,
                         updated_at = excluded.updated_at
                     WHERE $explicit = 1
-                       OR library_lyrics.origin NOT IN (
-                           $embedded, $sidecar, $manual, $edited, $empty);
+                       OR (library_lyrics.origin NOT IN (
+                               $embedded, $sidecar, $manual, $edited, $empty)
+                           AND (excluded.lrc IS NOT NULL OR library_lyrics.origin NOT IN (
+                               $qq, $kugou, $migu)));
                     """;
                 canonical.Parameters.AddWithValue("$source", sourcePath);
                 canonical.Parameters.AddWithValue(
@@ -175,6 +206,11 @@ internal sealed class SqliteLyricsCache :
                     "$edited", (int)LibraryLyricsOrigin.ManualEdited);
                 canonical.Parameters.AddWithValue(
                     "$empty", (int)LibraryLyricsOrigin.ManualEmpty);
+                // A negative provider response must not destroy the only
+                // fallback lyrics just before LibraryLyricsIndexer runs.
+                canonical.Parameters.AddWithValue("$qq", (int)LibraryLyricsOrigin.AutoQq);
+                canonical.Parameters.AddWithValue("$kugou", (int)LibraryLyricsOrigin.AutoKugou);
+                canonical.Parameters.AddWithValue("$migu", (int)LibraryLyricsOrigin.AutoMigu);
                 canonical.Parameters.AddWithValue(
                     "$explicit", explicitSelection ? 1 : 0);
                 await canonical.ExecuteNonQueryAsync(cancellationToken);
@@ -291,171 +327,124 @@ internal sealed class SqliteLyricsCache :
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    public async Task<Dictionary<string, LibraryLyricsRecord>>
-        LoadLibrarySnapshotAsync(
-            CancellationToken cancellationToken = default)
-    {
-        Dictionary<string, LibraryLyricsRecord> entries =
-            new(StringComparer.OrdinalIgnoreCase);
-
-        await using SqliteConnection connection =
-            await OpenAsync(cancellationToken);
-        await using SqliteCommand command = connection.CreateCommand();
-        command.CommandText =
+    public Task<Dictionary<string, LibraryLyricsHeader>> LoadLibraryIndexAsync(
+        CancellationToken cancellationToken = default, string? sourcePath = null) =>
+        LoadIndexAsync(
             """
-            SELECT source_path, origin, lrc, song_id,
-                   source_signature, updated_at
-              FROM library_lyrics;
-            """;
+            SELECT source_path, origin, coalesce(lrc GLOB $nonBlank, 0), song_id,
+                   source_signature, updated_at FROM library_lyrics
+            """,
+            static row => new LibraryLyricsHeader(
+                (LibraryLyricsOrigin)row.GetInt32(1), row.GetBoolean(2),
+                row.IsDBNull(3) ? null : row.GetInt64(3), row.GetString(4), row.GetString(5)),
+            sourcePath, cancellationToken);
 
-        await using SqliteDataReader reader =
-            await command.ExecuteReaderAsync(cancellationToken);
+    public Task<Dictionary<string, RemoteLyricsHeader>> LoadRemoteIndexAsync(
+        CancellationToken cancellationToken = default, string? sourcePath = null) =>
+        LoadIndexAsync(
+            """
+            SELECT source_path, song_id, coalesce(lrc GLOB $nonBlank, 0),
+                   fetched_at, merge_version FROM sync_lyrics
+            """,
+            static row => new RemoteLyricsHeader(
+                row.GetInt64(1), row.GetBoolean(2),
+                DateTimeOffset.Parse(row.GetString(3), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                row.GetInt32(4)),
+            sourcePath, cancellationToken);
+
+    private async Task<Dictionary<string, T>> LoadIndexAsync<T>(
+        string sql, Func<SqliteDataReader, T> read, string? sourcePath,
+        CancellationToken cancellationToken)
+    {
+        Dictionary<string, T> entries = new(StringComparer.OrdinalIgnoreCase);
+        await using SqliteConnection connection = await OpenAsync(cancellationToken);
+        await using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = sourcePath is null ? sql : sql + " WHERE source_path = $source";
+        command.Parameters.AddWithValue("$nonBlank", NonBlank);
+        if (sourcePath is not null) command.Parameters.AddWithValue("$source", sourcePath);
+        await using SqliteDataReader reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-        {
-            string source = reader.GetString(0);
-            entries[source] = new LibraryLyricsRecord(
-                source,
-                (LibraryLyricsOrigin)reader.GetInt32(1),
-                reader.IsDBNull(2) ? null : reader.GetString(2),
-                reader.IsDBNull(3) ? null : reader.GetInt64(3),
-                reader.GetString(4),
-                DateTimeOffset.Parse(
-                    reader.GetString(5),
-                    CultureInfo.InvariantCulture,
-                    DateTimeStyles.RoundtripKind));
-        }
-
+            entries[reader.GetString(0)] = read(reader);
         return entries;
     }
 
-    public async Task<Dictionary<string, CachedTrackLyrics>>
-        LoadRemoteSnapshotAsync(
-            CancellationToken cancellationToken = default)
-    {
-        Dictionary<string, CachedTrackLyrics> entries =
-            new(StringComparer.OrdinalIgnoreCase);
-
-        await using SqliteConnection connection =
-            await OpenAsync(cancellationToken);
-        await using SqliteCommand command = connection.CreateCommand();
-        command.CommandText =
-            """
-            SELECT source_path, song_id, lrc, fetched_at, merge_version
-              FROM sync_lyrics;
-            """;
-
-        await using SqliteDataReader reader =
-            await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            string source = reader.GetString(0);
-            entries[source] = new CachedTrackLyrics(
-                source,
-                reader.GetInt64(1),
-                reader.IsDBNull(2) ? null : reader.GetString(2),
-                DateTimeOffset.Parse(
-                    reader.GetString(3),
-                    CultureInfo.InvariantCulture,
-                    DateTimeStyles.RoundtripKind),
-                reader.GetInt32(4));
-        }
-
-        return entries;
-    }
-
-    public async Task SaveLibraryBatchAsync(
-        IReadOnlyCollection<LibraryLyricsRecord> records,
+    // A scan or network lookup can finish after a manual edit, clear, or
+    // provider selection. Apply only to the exact row seen at scan time.
+    public async Task<int> SaveLibraryBatchAsync(
+        IReadOnlyCollection<IndexedLyricsUpdate> updates,
         CancellationToken cancellationToken = default)
     {
-        if (records.Count == 0)
-        {
-            return;
-        }
-
-        await using SqliteConnection connection =
-            await OpenAsync(cancellationToken);
-        using SqliteTransaction transaction =
-            connection.BeginTransaction();
-
+        if (updates.Count == 0) return 0;
+        await using SqliteConnection connection = await OpenAsync(cancellationToken);
+        using SqliteTransaction transaction = connection.BeginTransaction();
         await using SqliteCommand command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText =
             """
-            INSERT INTO library_lyrics (
-                source_path, origin, lrc, song_id,
-                source_signature, updated_at
-            ) VALUES (
-                $source, $origin, $lrc, $songId,
-                $signature, $updatedAt
-            )
+            INSERT INTO library_lyrics (source_path, origin, lrc, song_id, source_signature, updated_at)
+            SELECT $source, $origin, $lrc, $songId, $signature, $updatedAt
+            WHERE $prior IS NULL OR EXISTS (SELECT 1 FROM library_lyrics WHERE source_path = $source)
             ON CONFLICT(source_path) DO UPDATE SET
-                origin = excluded.origin,
-                lrc = excluded.lrc,
-                song_id = excluded.song_id,
-                source_signature = excluded.source_signature,
-                updated_at = excluded.updated_at;
+                origin = excluded.origin, lrc = excluded.lrc, song_id = excluded.song_id,
+                source_signature = excluded.source_signature, updated_at = excluded.updated_at
+            WHERE library_lyrics.source_signature = $prior
+              AND library_lyrics.origin = $priorOrigin
+              AND library_lyrics.updated_at = $priorTime
+              AND library_lyrics.song_id IS $priorId;
             """;
-
-        try
+        var source = command.Parameters.Add("$source", SqliteType.Text);
+        var origin = command.Parameters.Add("$origin", SqliteType.Integer);
+        var text = command.Parameters.Add("$lrc", SqliteType.Text);
+        var songId = command.Parameters.Add("$songId", SqliteType.Integer);
+        var signature = command.Parameters.Add("$signature", SqliteType.Text);
+        var updated = command.Parameters.Add("$updatedAt", SqliteType.Text);
+        var prior = command.Parameters.Add("$prior", SqliteType.Text);
+        var priorOrigin = command.Parameters.Add("$priorOrigin", SqliteType.Integer);
+        var priorTime = command.Parameters.Add("$priorTime", SqliteType.Text);
+        var priorId = command.Parameters.Add("$priorId", SqliteType.Integer);
+        int count = 0;
+        foreach (var (record, expected) in updates)
         {
-            foreach (LibraryLyricsRecord record in records)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                command.Parameters.Clear();
-                command.Parameters.AddWithValue("$source", record.SourcePath);
-                command.Parameters.AddWithValue("$origin", (int)record.Origin);
-                command.Parameters.AddWithValue(
-                    "$lrc",
-                    record.Text is null ? DBNull.Value : record.Text);
-                command.Parameters.AddWithValue(
-                    "$songId",
-                    record.SongId is long id ? id : DBNull.Value);
-                command.Parameters.AddWithValue(
-                    "$signature",
-                    record.SourceSignature);
-                command.Parameters.AddWithValue(
-                    "$updatedAt",
-                    record.UpdatedAt.ToString(
-                        "O",
-                        CultureInfo.InvariantCulture));
-                await command.ExecuteNonQueryAsync(cancellationToken);
-            }
-
-            transaction.Commit();
+            cancellationToken.ThrowIfCancellationRequested();
+            source.Value = record.SourcePath;
+            origin.Value = (int)record.Origin;
+            text.Value = (object?)record.Text ?? DBNull.Value;
+            songId.Value = (object?)record.SongId ?? DBNull.Value;
+            signature.Value = record.SourceSignature;
+            updated.Value = record.UpdatedAt.ToString("O", CultureInfo.InvariantCulture);
+            prior.Value = (object?)expected?.SourceSignature ?? DBNull.Value;
+            priorOrigin.Value = expected is null ? DBNull.Value : (int)expected.Origin;
+            priorTime.Value = (object?)expected?.StoredTimestamp ?? DBNull.Value;
+            priorId.Value = (object?)expected?.SongId ?? DBNull.Value;
+            count += await command.ExecuteNonQueryAsync(cancellationToken);
         }
-        catch
-        {
-            transaction.Rollback();
-            throw;
-        }
+        cancellationToken.ThrowIfCancellationRequested();
+        transaction.Commit();
+        return count;
     }
 
     private async Task<SqliteConnection> OpenAsync(
         CancellationToken cancellationToken)
     {
-        string? directory = Path.GetDirectoryName(_databasePath);
-        if (!string.IsNullOrWhiteSpace(directory))
-        {
+        if (Volatile.Read(ref _schemaVersion) < 0
+            && Path.GetDirectoryName(_databasePath) is { Length: > 0 } directory)
             Directory.CreateDirectory(directory);
-        }
 
-        SqliteConnectionStringBuilder builder = new()
-        {
-            DataSource = _databasePath,
-            Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Default,
-        };
-        SqliteConnection connection =
-            new(builder.ToString());
+        SqliteConnection connection = new(_connectionString);
         try
         {
             await connection.OpenAsync(cancellationToken);
 
             await using SqliteCommand init =
                 connection.CreateCommand();
+            init.CommandText = "PRAGMA busy_timeout = 5000;";
+            await init.ExecuteNonQueryAsync(cancellationToken);
+            init.CommandText = "PRAGMA schema_version;";
+            long version = (long)(await init.ExecuteScalarAsync(cancellationToken))!;
+            if (version == Volatile.Read(ref _schemaVersion)) return connection;
+
             init.CommandText =
                 """
-                PRAGMA busy_timeout = 5000;
                 PRAGMA journal_mode = WAL;
                 CREATE TABLE IF NOT EXISTS sync_lyrics (
                     source_path TEXT PRIMARY KEY COLLATE NOCASE,
@@ -514,6 +503,8 @@ internal sealed class SqliteLyricsCache :
                 await migrate.ExecuteNonQueryAsync(cancellationToken);
             }
 
+            init.CommandText = "PRAGMA schema_version;";
+            Volatile.Write(ref _schemaVersion, (long)(await init.ExecuteScalarAsync(cancellationToken))!);
             return connection;
         }
         catch

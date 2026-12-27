@@ -1,5 +1,6 @@
 using System.Text.Json;
 using MusicLoom.Core.Configuration;
+using MusicLoom.Core.Lyrics;
 
 namespace MusicLoom.Core.State;
 
@@ -114,12 +115,22 @@ public class StateStore
             if (File.Exists(Path)
                 && _loadedPrimarySuccessfully)
             {
-                File.Copy(
-                    Path,
-                    BackupPath,
-                    overwrite: true);
+                // Never truncate a link at the backup path or leave a
+                // partial backup if copying runs out of disk space.
+                string backupTemp = temporaryPath + ".bak";
+                try
+                {
+                    File.Copy(Path, backupTemp);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    File.Move(backupTemp, BackupPath, overwrite: true);
+                }
+                finally
+                {
+                    TryDelete(backupTemp);
+                }
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             File.Move(
                 temporaryPath,
                 Path,
@@ -181,6 +192,19 @@ public class StateStore
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(settings);
+
+        // A generated sidecar is an independent output. Missing output
+        // requires only lyrics work, never another audio copy or match.
+        if (settings.Organizer.Lyrics.Enabled
+            && (state.Lyrics == LyricsState.Written
+                || (state.Lyrics == LyricsState.Existing && state.LyricsFingerprint is not null))
+            && LyricsStorageModes.Normalize(settings.Organizer.Lyrics.StorageMode) == LyricsStorageModes.Sidecar
+            && state.DestinationPath is string audio)
+        {
+            FileInfo sidecar = new(SidecarLrcLyricsWriter.GetSidecarPath(audio));
+            if (!sidecar.Exists || (settings.Organizer.Lyrics.OverrideExisting && sidecar.Length == 0))
+                return false;
+        }
 
         // NetEase recognition and periodic provider refresh are explicit
         // actions, not implicit synchronization work. An unmatched track

@@ -12,18 +12,28 @@
     <ProjectReference Include="../../src/MusicLoom.LyricsProviders/MusicLoom.LyricsProviders.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="../../src/MusicLoom.App/Mcp/*.cs" Link="AppMcp/%(Filename)%(Extension)" />
+    <Compile Include="../../src/MusicLoom.App/ArtworkThumbnailLoader.cs" Link="AppPresentation/ArtworkThumbnailLoader.cs" />
     <Compile Include="../../src/MusicLoom.App/LibraryDatabase.cs"
              Link="AppPersistence/LibraryDatabase.cs" />
     <Compile Include="../../src/MusicLoom.App/SqliteStateStore.cs"
              Link="AppPersistence/SqliteStateStore.cs" />
     <Compile Include="../../src/MusicLoom.App/SqliteLyricsCache.cs"
              Link="AppPersistence/SqliteLyricsCache.cs" />
+    <Compile Include="../../src/MusicLoom.App/SqliteProviderMatchStore.cs"
+             Link="AppPersistence/SqliteProviderMatchStore.cs" />
     <Compile Include="../../src/MusicLoom.App/LibraryLyricsIndexer.cs"
              Link="AppPersistence/LibraryLyricsIndexer.cs" />
     <Compile Include="../../src/MusicLoom.App/UserFacingErrors.cs"
              Link="AppPersistence/UserFacingErrors.cs" />
     <Compile Include="../../src/MusicLoom.App/LibraryMatchStatusResolver.cs"
              Link="AppPresentation/LibraryMatchStatusResolver.cs" />
+    <Compile Include="../../src/MusicLoom.App/ProviderMatchReviewPolicy.cs"
+             Link="AppPresentation/ProviderMatchReviewPolicy.cs" />
+    <Compile Include="../../src/MusicLoom.App/ProviderMetadataSearchPrefetch.cs"
+             Link="AppPresentation/ProviderMetadataSearchPrefetch.cs" />
+    <Compile Include="../../src/MusicLoom.App/BoundedMatchWorkQueue.cs"
+             Link="AppPresentation/BoundedMatchWorkQueue.cs" />
     <Compile Include="../../src/MusicLoom.App/ClipboardAccessRetry.cs"
              Link="AppPresentation/ClipboardAccessRetry.cs" />
     <Compile Include="../../src/MusicLoom.App/TomlSettingsStore.cs"

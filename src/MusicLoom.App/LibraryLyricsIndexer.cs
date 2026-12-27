@@ -2,6 +2,7 @@ using MusicLoom.Core.Lyrics;
 using MusicLoom.Core.Scanning;
 using MusicLoom.Core.State;
 using MusicLoom.Metadata;
+using MusicLoom.Tagging;
 
 namespace MusicLoom.App;
 
@@ -15,34 +16,59 @@ namespace MusicLoom.App;
 internal sealed class LibraryLyricsIndexer
 {
     private readonly SqliteLyricsCache _cache;
-    private readonly Func<string, string?> _readEmbedded;
+    private readonly Func<string, string?>? _readEmbedded;
+    private readonly AtlMetadataReader? _scannedMetadata;
     private readonly Action<string, Exception>? _reportError;
 
     public LibraryLyricsIndexer(
         SqliteLyricsCache cache,
         Func<string, string?>? readEmbedded = null,
-        Action<string, Exception>? reportError = null)
+        Action<string, Exception>? reportError = null,
+        AtlMetadataReader? scannedMetadata = null)
     {
         _cache = cache;
-        _readEmbedded =
-            readEmbedded ?? AtlTrackInspector.ReadEmbeddedLyrics;
+        _readEmbedded = readEmbedded;
+        _scannedMetadata = scannedMetadata;
         _reportError = reportError;
     }
 
-    public async Task RefreshAsync(
+    private static bool IsWave(string path) =>
+        Path.GetExtension(path).Equals(".wav", StringComparison.OrdinalIgnoreCase);
+
+    private string? ReadEmbedded(FileInfo source)
+    {
+        string path = source.FullName;
+        if (_readEmbedded is not null) return _readEmbedded(path);
+        string? text = _scannedMetadata is not null && _scannedMetadata.TryTakeLyrics(source, out var captured)
+            ? captured : AtlTrackInspector.ReadEmbeddedLyrics(path);
+        return string.IsNullOrWhiteSpace(text) && IsWave(path)
+            ? TagLibSharpLyricsWriter.ReadWaveId3Lyrics(path)
+            : text;
+    }
+
+    public async Task<LibraryPlan> RefreshAsync(
         LibraryPlan plan,
         StateDocument state,
         CancellationToken cancellationToken = default)
     {
-        Dictionary<string, LibraryLyricsRecord> current =
-            await _cache.LoadLibrarySnapshotAsync(cancellationToken);
-        Dictionary<string, CachedTrackLyrics> remoteRows =
-            await _cache.LoadRemoteSnapshotAsync(cancellationToken);
-        List<LibraryLyricsRecord> changed = [];
+        cancellationToken.ThrowIfCancellationRequested();
+        if (plan.Entries.Count == 0) return plan;
 
-        foreach (PlanEntry entry in plan.Entries)
+        string? only = plan.Entries.Count == 1 ? plan.Entries[0].SourcePath : null;
+        var current = await _cache.LoadLibraryIndexAsync(cancellationToken, only);
+        Dictionary<string, RemoteLyricsHeader> remoteRows = plan.Entries.Any(entry =>
+            state.Tracks.TryGetValue(entry.SourcePath, out var row)
+            && !row.NeteaseMatchSuppressed && row.NeteaseSongId.HasValue)
+            ? await _cache.LoadRemoteIndexAsync(cancellationToken, only)
+            : new(StringComparer.OrdinalIgnoreCase);
+        PlanEntry[]? revised = null;
+        List<IndexedLyricsUpdate> changed = [];
+
+        for (int i = 0; i < plan.Entries.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            PlanEntry entry = plan.Entries[i];
+            if (entry.Status == PlanEntryStatus.Error) continue;
 
             try
             {
@@ -53,6 +79,27 @@ internal sealed class LibraryLyricsIndexer
                     remoteRows,
                     changed,
                     cancellationToken);
+
+                // The audio scanner ran before we indexed the local LRC.
+                // Compare durable timestamps so dismissing the confirmation
+                // dialog or restarting cannot lose a pending sidecar edit.
+                if (entry.Status == PlanEntryStatus.Unchanged
+                    && current.TryGetValue(entry.SourcePath, out var lyrics)
+                    && lyrics.HasLyrics
+                    && state.Tracks.TryGetValue(entry.SourcePath, out var track)
+                    && ((lyrics.Origin is LibraryLyricsOrigin.Sidecar or LibraryLyricsOrigin.Embedded
+                            && lyrics.UpdatedAt > (track.LyricsCheckedAt ?? track.ProcessedAt))
+                        || (lyrics.Origin == LibraryLyricsOrigin.AutoMigu
+                            && track.Lyrics == LyricsState.Unknown)))
+                {
+                    revised ??= plan.Entries.ToArray();
+                    revised[i] = entry with
+                    {
+                        Status = PlanEntryStatus.Modified,
+                        NeedsAudioCopy = false,
+                        Detail = "Materialize canonical cached lyrics.",
+                    };
+                }
             }
             catch (OperationCanceledException)
             {
@@ -69,16 +116,21 @@ internal sealed class LibraryLyricsIndexer
         await _cache.SaveLibraryBatchAsync(
             changed,
             cancellationToken);
+        return revised is null ? plan : new LibraryPlan(revised, plan.Covers, plan.Playlists);
     }
 
     private async Task RefreshTrackAsync(
         PlanEntry entry,
         StateDocument state,
-        Dictionary<string, LibraryLyricsRecord> currentRows,
-        Dictionary<string, CachedTrackLyrics> remoteRows,
-        List<LibraryLyricsRecord> changed,
+        Dictionary<string, LibraryLyricsHeader> currentRows,
+        Dictionary<string, RemoteLyricsHeader> remoteRows,
+        List<IndexedLyricsUpdate> changed,
         CancellationToken cancellationToken)
     {
+        currentRows.TryGetValue(entry.SourcePath, out LibraryLyricsHeader? current);
+        if (current?.Origin is LibraryLyricsOrigin.ManualEdited or LibraryLyricsOrigin.ManualEmpty)
+            return;
+
         FileInfo source = new(entry.SourcePath);
         if (!source.Exists)
         {
@@ -93,11 +145,11 @@ internal sealed class LibraryLyricsIndexer
                 ? track.NeteaseSongId
                 : null;
 
-        CachedTrackLyrics? remote =
+        RemoteLyricsHeader? remote =
             songId is long id
             && remoteRows.TryGetValue(
                 entry.SourcePath,
-                out CachedTrackLyrics? candidate)
+                out RemoteLyricsHeader? candidate)
             && candidate.SongId == id
                 ? candidate
                 : null;
@@ -107,23 +159,24 @@ internal sealed class LibraryLyricsIndexer
 
         string signature = string.Join(
             "|",
-            Stamp(entry.SourcePath),
-            Stamp(sourceSidecarPath),
+            Stamp(source),
+            Stamp(new FileInfo(sourceSidecarPath)),
             songId?.ToString() ?? "none",
             remote?.FetchedAt.UtcTicks.ToString() ?? "no-remote",
             remote?.MergeVersion.ToString() ?? "no-merge-version");
 
-        currentRows.TryGetValue(
-            entry.SourcePath,
-            out LibraryLyricsRecord? current);
+        // Refresh only legacy WAV signatures that predate RIFF ID3 fallback.
+        if (IsWave(entry.SourcePath)) signature += "|wav-id3-v1";
 
-        // Explicitly edited or cleared lyrics override every subsequent
-        // rescan; neither a source tag nor a provider can undo this decision.
-        if (current?.Origin is LibraryLyricsOrigin.ManualEdited
-            or LibraryLyricsOrigin.ManualEmpty)
-        {
-            return;
-        }
+        // Most files can keep their original signature. For a tag editor
+        // that preserves timestamps, reuse the scanner's probe. Retain it
+        // after sync and detect a reversion after cancelled confirmation.
+        ulong? probe = entry.ChangedSourceHash;
+        if (probe is null && track is not null
+            && current?.SourceSignature.StartsWith("probe:", StringComparison.Ordinal) == true
+            && StateStore.IsSourceStatUnchanged(track, source))
+            probe = track.QuickHash;
+        if (probe.HasValue) signature = $"probe:{probe.Value:x16}|{signature}";
 
         // Recover the user's prior manual confirmation when upgrading
         // from builds that had no explicit lyric-provenance mode. Ordinary
@@ -143,6 +196,14 @@ internal sealed class LibraryLyricsIndexer
             return;
         }
 
+        // Only hydrate changed documents. The common warm path never copies
+        // the library's lyrics into managed strings.
+        CachedTrackLyrics? candidateText = remote?.HasLyrics == true
+            ? await _cache.GetAsync(entry.SourcePath, remote.SongId, cancellationToken)
+            : null;
+        if (remote?.HasLyrics == true && candidateText?.FetchedAt != remote.FetchedAt)
+            return; // The provider changed while we were indexing.
+
         // User-selected lyrics survive source-tag/sidecar rescans and
         // remain distinct from automatic recognition.
         if (preferProvider && remote is not null)
@@ -150,19 +211,17 @@ internal sealed class LibraryLyricsIndexer
             LibraryLyricsRecord preferred = new(
                 entry.SourcePath,
                 LibraryLyricsOrigin.ManualNetease,
-                remote.Lrc,
+                candidateText?.Lrc,
                 songId,
                 signature,
                 DateTimeOffset.UtcNow);
-            changed.Add(preferred);
-            currentRows[entry.SourcePath] = preferred;
+            changed.Add(new(preferred, current));
+            currentRows[entry.SourcePath] = LibraryLyricsHeader.From(preferred);
             return;
         }
 
-        string? embedded =
-            await Task.Run(
-                () => _readEmbedded(entry.SourcePath),
-                cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        string? embedded = ReadEmbedded(source);
 
         LibraryLyricsOrigin origin = LibraryLyricsOrigin.None;
         string? lyrics = null;
@@ -189,7 +248,7 @@ internal sealed class LibraryLyricsIndexer
         if (lyrics is null && remote?.HasLyrics == true)
         {
             origin = LibraryLyricsOrigin.Netease;
-            lyrics = remote.Lrc;
+            lyrics = candidateText?.Lrc;
         }
         else if (lyrics is null && remote is not null)
         {
@@ -198,11 +257,29 @@ internal sealed class LibraryLyricsIndexer
             origin = LibraryLyricsOrigin.Netease;
         }
 
-        if (current is not null
-            && current.Origin == origin
-            && string.Equals(
-                current.Text, lyrics, StringComparison.Ordinal)
-            && current.SongId == songId
+        LibraryLyricsRecord? previous = current?.HasLyrics == true && (current.Origin == origin
+            || lyrics is null)
+            ? await _cache.GetLibraryAsync(entry.SourcePath, cancellationToken) : null;
+        if (lyrics is null
+            && current is
+            {
+                Origin: LibraryLyricsOrigin.AutoQq
+                    or LibraryLyricsOrigin.AutoKugou
+                    or LibraryLyricsOrigin.AutoMigu,
+                HasLyrics: true,
+            })
+        {
+            // Unlike ManualEdited, automated metadata choices are lower
+            // priority than source embedded/sidecar and NetEase caches.
+            // They remain canonical if none of those sources is available,
+            // and a scan can replace them when local lyrics appear.
+            origin = current.Origin;
+            lyrics = previous?.Text;
+        }
+
+        bool unchangedText = current is not null && current.Origin == origin
+            && string.Equals(previous?.Text, lyrics, StringComparison.Ordinal);
+        if (unchangedText && current!.SongId == songId
             && current.SourceSignature == signature)
         {
             return;
@@ -214,9 +291,9 @@ internal sealed class LibraryLyricsIndexer
             lyrics,
             songId,
             signature,
-            DateTimeOffset.UtcNow);
-        changed.Add(updated);
-        currentRows[entry.SourcePath] = updated;
+            unchangedText ? current!.UpdatedAt : DateTimeOffset.UtcNow);
+        changed.Add(new(updated, current));
+        currentRows[entry.SourcePath] = LibraryLyricsHeader.From(updated);
     }
 
     private static async Task<string?> ReadIfPresentAsync(
@@ -235,17 +312,7 @@ internal sealed class LibraryLyricsIndexer
             : content;
     }
 
-    private static string Stamp(string? path)
-    {
-        if (path is null)
-        {
-            return "-";
-        }
-
-        FileInfo info = new(path);
-        return info.Exists
-            ? $"{Path.GetFullPath(path)}:{info.Length}:{info.LastWriteTimeUtc.Ticks}"
-            : $"{Path.GetFullPath(path)}:missing";
-    }
-
+    private static string Stamp(FileInfo info) => info.Exists
+        ? $"{info.FullName}:{info.Length}:{info.LastWriteTimeUtc.Ticks}"
+        : $"{info.FullName}:missing";
 }

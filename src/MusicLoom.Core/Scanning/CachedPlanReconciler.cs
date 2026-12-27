@@ -49,6 +49,26 @@ public static class CachedPlanReconciler
         bool sourceMatches =
             StateStore.IsSourceStatUnchanged(stored, source);
 
+        // A cancelled scan can have detected a same-size, same-time tag
+        // edit. Recheck only previously pending copies on startup.
+        ulong? changedHash = null;
+        if (sourceMatches && entry.NeedsAudioCopy && stored.QuickHash != 0)
+        {
+            try
+            {
+                ulong current = QuickFileHash.Compute(entry.SourcePath);
+                if (current != stored.QuickHash)
+                {
+                    changedHash = current;
+                    sourceMatches = false;
+                }
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                return entry;
+            }
+        }
+
         bool destinationMatches =
             entry.DestinationPath is string target
             && stored.DestinationPath is string previous
@@ -87,6 +107,8 @@ public static class CachedPlanReconciler
                 ? PlanEntryStatus.Unchanged
                 : PlanEntryStatus.Modified,
             NeedsAudioCopy = copyRequired,
+            ChangedSourceHash = changedHash,
+            ObservedAudio = null,
             Detail = complete
                 ? null
                 : copyRequired

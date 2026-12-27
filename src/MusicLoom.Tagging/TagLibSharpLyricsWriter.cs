@@ -15,6 +15,14 @@ public sealed class TagLibSharpLyricsWriter :
     private static readonly ReadOnlyByteVector UsltId = "USLT";
     private static readonly ReadOnlyByteVector TxxxId = "TXXX";
 
+    // ATL can miss the ID3 chunk emitted by TagLib in a RIFF/WAVE file.
+    // Read the same USLT frame we write, without loading audio properties.
+    public static string? ReadWaveId3Lyrics(string path)
+    {
+        using TagLib.File file = OpenId3File(path, ".wav");
+        return file.GetTag(TagTypes.Id3v2, create: false)?.Lyrics;
+    }
+
     public ValueTask<LyricsProbeResult> ProbeAsync(
         string path,
         CancellationToken cancellationToken = default)
@@ -81,7 +89,7 @@ public sealed class TagLibSharpLyricsWriter :
         cancellationToken.ThrowIfCancellationRequested();
 
         string extension = Path.GetExtension(path);
-        string lrc = lyrics.ToString();
+        string lrc = lyrics.ToStandardLrcString();
 
         LyricsWriteResult result;
         if (IsId3(extension))

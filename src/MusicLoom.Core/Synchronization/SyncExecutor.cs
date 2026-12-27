@@ -21,7 +21,10 @@ public sealed record TrackSyncWarning(
     string? RecordedArtist,
     string? MatchedArtist,
     bool TitleMismatch,
-    bool ArtistMismatch);
+    bool ArtistMismatch)
+{
+    public LibraryLyricsOrigin? AutomaticOrigin { get; init; }
+}
 
 public sealed record SyncExecutionSummary(
     LocalMaterializeSummary Local,
@@ -66,6 +69,7 @@ public sealed class SyncExecutor
     private readonly IEmbeddedLyricsCleaner? _embeddedLyricsCleaner;
     private readonly ILyricsOffsetStore? _lyricsOffsetStore;
     private readonly int _checkpointInterval;
+    private readonly Func<PlanEntry, LibraryLyricsOrigin, TrackSyncWarning?>? _reviewLyrics;
 
     public SyncExecutor(
         LocalLibraryMaterializer materializer,
@@ -76,7 +80,8 @@ public sealed class SyncExecutor
         ITrackLyricsCache? lyricsCache = null,
         ILibraryLyricsCache? libraryLyricsCache = null,
         IEmbeddedLyricsCleaner? embeddedLyricsCleaner = null,
-        ILyricsOffsetStore? lyricsOffsetStore = null)
+        ILyricsOffsetStore? lyricsOffsetStore = null,
+        Func<PlanEntry, LibraryLyricsOrigin, TrackSyncWarning?>? reviewLyrics = null)
     {
         if (checkpointInterval <= 0)
         {
@@ -93,6 +98,7 @@ public sealed class SyncExecutor
         _libraryLyricsCache = libraryLyricsCache;
         _embeddedLyricsCleaner = embeddedLyricsCleaner;
         _lyricsOffsetStore = lyricsOffsetStore;
+        _reviewLyrics = reviewLyrics;
         _checkpointInterval = checkpointInterval;
     }
 
@@ -111,6 +117,7 @@ public sealed class SyncExecutor
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(stateStore);
 
+        LibraryPathSafety.ValidateStatePath(settings, stateStore.Path);
         Progress<LocalMaterializeProgress>
             materializeProgress = new(value =>
             {
@@ -160,9 +167,15 @@ public sealed class SyncExecutor
             Path.GetFullPath(
                 settings.Path.DestinationDirectory);
 
+        // Another track can take over the old path in the same plan (e.g.
+        // swapped album tags). Never delete a live output after copying it.
+        HashSet<string> liveOutputs = plan.Entries
+            .Where(static entry => entry.DestinationPath is not null)
+            .Select(static entry => Path.GetFullPath(entry.DestinationPath!))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (PlanEntry entry in plan.Entries)
         {
-            if (!entry.NeedsAudioCopy
+            if (entry.Status == PlanEntryStatus.Error || !entry.NeedsAudioCopy
                 || entry.DestinationPath is null
                 || failedTrackSources.Contains(
                     entry.SourcePath)
@@ -170,9 +183,7 @@ public sealed class SyncExecutor
                     entry.SourcePath,
                     out TrackState? previous)
                 || previous.DestinationPath is null
-                || PathsEqual(
-                    previous.DestinationPath,
-                    entry.DestinationPath)
+                || liveOutputs.Contains(Path.GetFullPath(previous.DestinationPath))
                 || !File.Exists(
                     entry.DestinationPath)
                 || !File.Exists(
@@ -196,6 +207,7 @@ public sealed class SyncExecutor
                     continue;
                 }
 
+                LibraryPathSafety.ValidateOutput(destinationRoot, previousFull);
                 FileInfo previousFile =
                     new(previousFull);
 
@@ -233,6 +245,7 @@ public sealed class SyncExecutor
                 StringComparer.OrdinalIgnoreCase),
         };
 
+        bool savingCheckpoint = false;
         int completedTracks = 0;
         List<string> completedSources = [];
         int existingLyrics = 0;
@@ -241,6 +254,10 @@ public sealed class SyncExecutor
         int noLyrics = 0;
         int unsupportedLyrics = 0;
 
+        string expectedRecipe = SyncRecipe.For(settings);
+        bool sidecarMode = settings.Organizer.Lyrics.Enabled
+            && LyricsStorageModes.Normalize(settings.Organizer.Lyrics.StorageMode)
+                == LyricsStorageModes.Sidecar;
         PlanEntry[] work = plan.Entries
             .Where(entry =>
                 (entry.Status is PlanEntryStatus.New or PlanEntryStatus.Modified)
@@ -264,30 +281,58 @@ public sealed class SyncExecutor
             }
 
             string stage = "state";
-            bool canonicalOutputPending = false;
-            TrackState partial = BuildPartialState(
-                entry,
-                updatedState);
+            TrackState partial;
+            try
+            {
+                if (!entry.NeedsAudioCopy)
+                    entry.ObservedAudio?.CheckDestination(entry.DestinationPath);
+                partial = BuildPartialState(entry, updatedState);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                // The source may disappear between copying and enrichment.
+                // Do not abandon completed work for the rest of the library.
+                errors.Add(new TrackSyncError(entry.SourcePath, stage, error.Message));
+                progress?.Report(new SyncExecutionProgress(
+                    index + 1, work.Length, entry.SourcePath, "failed"));
+                continue;
+            }
+
+            // Untimed text stays available in SQLite. Never serialize it as
+            // an empty LRC over a valid target or replace it via a provider.
+            async Task KeepUntimedAsync()
+            {
+                partial = partial with
+                {
+                    Lyrics = LyricsState.Existing,
+                    LyricsCheckedAt = DateTimeOffset.UtcNow,
+                    LyricsFingerprint = null,
+                };
+                existingLyrics++;
+                await CompleteAsync(entry, partial, expectedRecipe, index + 1);
+            }
 
             // Stage the partial state before any external/network operation.
             // If cancellation occurs, this is enough for the next scan to
             // reuse metadata and an already materialized destination.
-            updatedState.Tracks[entry.SourcePath] = partial;
+            updatedState.Tracks[entry.SourcePath] = partial with { RecipeVersion = string.Empty };
 
             try
             {
-                string expectedRecipe = SyncRecipe.For(settings);
+                if (settings.Organizer.Lyrics.Enabled
+                    && (_embeddedLyricsCleaner is not null || _lyricsWriter is not SidecarLrcLyricsWriter))
+                {
+                    stage = "prepare-audio-tags";
+                    await LocalLibraryMaterializer.EnsurePrivateAudioAsync(
+                        entry.DestinationPath, cancellationToken);
+                }
 
                 // Sidecar mode owns the destination's lyrics exclusively.
                 // Strip stale embedded lyrics regardless of whether any local
                 // or remote lyrics are cached or available. This must happen
                 // before every early-completion branch below, including a
                 // negative cache hit and an unchanged local sidecar.
-                if (settings.Organizer.Lyrics.Enabled
-                    && LyricsStorageModes.Normalize(
-                        settings.Organizer.Lyrics.StorageMode)
-                        == LyricsStorageModes.Sidecar
-                    && _embeddedLyricsCleaner is not null)
+                if (sidecarMode && _embeddedLyricsCleaner is not null)
                 {
                     stage = "remove-embedded-lyrics";
                     await _embeddedLyricsCleaner.RemoveAsync(
@@ -317,7 +362,7 @@ public sealed class SyncExecutor
                         // User explicitly deleted all lyrics, including replicas.
                         // Never touch the source audio or source sidecar.
                         stage = "clear-lyrics";
-                        if (_embeddedLyricsCleaner is not null)
+                        if (!sidecarMode && _embeddedLyricsCleaner is not null)
                         {
                             await _embeddedLyricsCleaner.RemoveAsync(
                                 entry.DestinationPath, cancellationToken);
@@ -337,19 +382,43 @@ public sealed class SyncExecutor
 
                     if (canonical is
                         {
-                            Origin: LibraryLyricsOrigin.ManualEdited,
+                            Origin: LibraryLyricsOrigin.ManualEdited
+                                or LibraryLyricsOrigin.AutoQq
+                                or LibraryLyricsOrigin.AutoKugou
+                                or LibraryLyricsOrigin.AutoMigu,
                             HasLyrics: true,
                         } && canonical.Text is string editedText)
                     {
+                        // An unrelated provider warning must never block local
+                        // lyrics or an explicit edit. Review the actual origin.
+                        if (canonical.Origin != LibraryLyricsOrigin.ManualEdited
+                            && _reviewLyrics?.Invoke(entry, canonical.Origin) is { } review)
+                        {
+                            warnings.Add(review);
+                            updatedState.Tracks[entry.SourcePath] = partial with { RecipeVersion = string.Empty };
+                            progress?.Report(new SyncExecutionProgress(
+                                index + 1, work.Length, entry.SourcePath, "match", Warning: review));
+                            continue;
+                        }
                         stage = "write-edited-lyrics";
                         LrcDocument edited = LrcDocument.Parse(editedText);
+                        if (edited.Lines.Count == 0)
+                        {
+                            await KeepUntimedAsync();
+                            continue;
+                        }
                         int offset = _lyricsOffsetStore is null ? 0 :
                             await _lyricsOffsetStore.GetOffsetMillisecondsAsync(
                                 entry.SourcePath, cancellationToken) ?? 0;
+                        LrcDocument shifted = LrcDocument.Shift(edited, offset);
+                        bool explicitlyEdited = canonical.Origin
+                            == LibraryLyricsOrigin.ManualEdited;
                         LyricsWriteResult output = await _lyricsWriter.WriteAsync(
                             entry.DestinationPath,
-                            LrcDocument.Shift(edited, offset),
-                            overrideExisting: true,
+                            shifted.ForSynchronization(
+                                settings.Organizer.Lyrics.IncludeRomanization),
+                            overrideExisting: explicitlyEdited
+                                || settings.Organizer.Lyrics.OverrideExisting,
                             cancellationToken);
                         partial = partial with
                         {
@@ -358,7 +427,10 @@ public sealed class SyncExecutor
                                 : output.Status == LyricsWriteStatus.SkippedExisting
                                     ? LyricsState.Existing : LyricsState.Unsupported,
                             LyricsCheckedAt = DateTimeOffset.UtcNow,
-                            LyricsFingerprint = ComputeLyricsFingerprint(edited),
+                            LyricsFingerprint = output.Status
+                                == LyricsWriteStatus.Written
+                                    ? ComputeLyricsFingerprint(shifted)
+                                    : partial.LyricsFingerprint,
                         };
                         if (output.Status == LyricsWriteStatus.Written) writtenLyrics++;
                         else if (output.Status == LyricsWriteStatus.SkippedExisting) existingLyrics++;
@@ -383,12 +455,17 @@ public sealed class SyncExecutor
                                 || storedOffset.HasValue)
                             && canonical.Text is string embeddedText)
                         {
-                            LrcDocument shifted = LrcDocument.Shift(
-                                LrcDocument.Parse(embeddedText),
-                                storedOffset ?? 0);
+                            LrcDocument embedded = LrcDocument.Parse(embeddedText);
+                            if (embedded.Lines.Count == 0)
+                            {
+                                await KeepUntimedAsync();
+                                continue;
+                            }
+                            LrcDocument shifted = LrcDocument.Shift(embedded, storedOffset ?? 0);
                             LyricsWriteResult result = await _lyricsWriter.WriteAsync(
                                 entry.DestinationPath,
-                                shifted,
+                                shifted.ForSynchronization(
+                                    settings.Organizer.Lyrics.IncludeRomanization),
                                 storedOffset.HasValue
                                     || settings.Organizer.Lyrics.OverrideExisting,
                                 cancellationToken);
@@ -451,16 +528,7 @@ public sealed class SyncExecutor
 
                         if (localDocument.Lines.Count == 0)
                         {
-                            // Untimed lyrics can still be shown from SQLite;
-                            // do not erase them or replace with NetEase.
-                            partial = partial with
-                            {
-                                Lyrics = LyricsState.Existing,
-                                LyricsCheckedAt = DateTimeOffset.UtcNow,
-                            };
-                            existingLyrics++;
-                            await CompleteAsync(
-                                entry, partial, expectedRecipe, index + 1);
+                            await KeepUntimedAsync();
                             continue;
                         }
 
@@ -469,6 +537,8 @@ public sealed class SyncExecutor
                                 entry.SourcePath, cancellationToken);
                         LrcDocument shiftedLocal = LrcDocument.Shift(
                             localDocument, localOffset ?? 0);
+                        LrcDocument localOutput = shiftedLocal.ForSynchronization(
+                            settings.Organizer.Lyrics.IncludeRomanization);
                         if (_lyricsWriter is SidecarLrcLyricsWriter)
                         {
                             string outputPath =
@@ -476,14 +546,14 @@ public sealed class SyncExecutor
                                     entry.DestinationPath);
                             if (File.Exists(outputPath)
                                 && string.Equals(
-                                    LrcDocument.Parse(
-                                        File.ReadAllText(outputPath)).ToString(),
-                                    shiftedLocal.ToString(),
+                                    await File.ReadAllTextAsync(outputPath, cancellationToken),
+                                    localOutput.ToStandardLrcString(),
                                     StringComparison.Ordinal))
                             {
                                 partial = partial with
                                 {
                                     Lyrics = LyricsState.Existing,
+                                    LyricsFingerprint = ComputeLyricsFingerprint(shiftedLocal),
                                     LyricsCheckedAt = DateTimeOffset.UtcNow,
                                 };
                                 existingLyrics++;
@@ -500,7 +570,7 @@ public sealed class SyncExecutor
                         LyricsWriteResult localWrite =
                             await _lyricsWriter.WriteAsync(
                                 entry.DestinationPath,
-                                shiftedLocal,
+                                localOutput,
                                 localOffset.HasValue
                                     || settings.Organizer.Lyrics.OverrideExisting,
                                 cancellationToken);
@@ -715,9 +785,7 @@ public sealed class SyncExecutor
                                 DateTimeOffset.UtcNow,
                         };
 
-                    await stateStore.SaveAsync(
-                        updatedState,
-                        cancellationToken);
+                    await SaveCheckpointAsync();
                     continue;
                 }
 
@@ -780,9 +848,6 @@ public sealed class SyncExecutor
                     }
                 }
 
-                canonicalOutputPending = _lyricsCache is not null
-                    || lyricsOnly;
-
                 if (lookup.Status == LyricsLookupStatus.NoLyrics
                     || lookup.Lyrics is null
                     || lookup.Lyrics.Lines.Count == 0)
@@ -817,7 +882,7 @@ public sealed class SyncExecutor
                     lookup.Lyrics, outputOffset ?? 0);
                 LyricsWriteResult write = await _lyricsWriter.WriteAsync(
                     entry.DestinationPath,
-                    shiftedRemote,
+                    shiftedRemote.ForSynchronization(settings.Organizer.Lyrics.IncludeRomanization),
                     outputOffset.HasValue
                         || settings.Organizer.Lyrics.OverrideExisting,
                     cancellationToken);
@@ -855,7 +920,7 @@ public sealed class SyncExecutor
 
                 await CompleteAsync(entry, partial, expectedRecipe, index + 1);
             }
-            catch (Exception exception) when (exception is not OperationCanceledException)
+            catch (Exception exception) when (!savingCheckpoint && exception is not OperationCanceledException)
             {
                 // Persist useful partial work (copied destination, metadata,
                 // successful recognition) but never claim the current recipe
@@ -863,9 +928,7 @@ public sealed class SyncExecutor
                 // recopying an unchanged destination.
                 updatedState.Tracks[entry.SourcePath] = partial with
                 {
-                    RecipeVersion = canonicalOutputPending
-                        ? string.Empty
-                        : GetPreviousValidRecipe(state, entry),
+                    RecipeVersion = string.Empty,
                     ProcessedAt = DateTimeOffset.UtcNow,
                 };
 
@@ -914,6 +977,15 @@ public sealed class SyncExecutor
             errors,
             completedSources);
 
+        async Task SaveCheckpointAsync()
+        {
+            // Let a failed save escape the track-level exception filter.
+            // Otherwise a completed track could also be reported as failed.
+            savingCheckpoint = true;
+            await stateStore.SaveAsync(updatedState, cancellationToken);
+            savingCheckpoint = false;
+        }
+
         async Task CompleteAsync(
             PlanEntry entry,
             TrackState trackState,
@@ -935,18 +1007,13 @@ public sealed class SyncExecutor
             completedTracks++;
             completedSources.Add(entry.SourcePath);
 
-            progress?.Report(new SyncExecutionProgress(
-                processed,
-                work.Length,
-                entry.SourcePath,
-                "complete"));
-
             if (completedTracks % _checkpointInterval == 0)
             {
-                await stateStore.SaveAsync(
-                    updatedState,
-                    cancellationToken);
+                await SaveCheckpointAsync();
             }
+
+            progress?.Report(new SyncExecutionProgress(
+                processed, work.Length, entry.SourcePath, "complete"));
         }
     }
 
@@ -967,45 +1034,41 @@ public sealed class SyncExecutor
             return null;
         }
 
-        string? recordedTitle =
-            entry.Metadata.Title;
-        string? recordedArtist =
-            entry.Metadata.AlbumArtist
-            ?? entry.Metadata.Artist;
-
-        bool titleMismatch =
-            HasComparableValue(
-                recordedTitle)
-            && HasComparableValue(
-                state.NeteaseTrackName)
-            && !MetadataValuesEqual(
-                recordedTitle!,
-                state.NeteaseTrackName!);
-
-        bool artistMismatch =
-            HasComparableValue(
-                recordedArtist)
-            && HasComparableValue(
-                state.NeteaseTrackArtist)
-            && !ArtistsCompatible(
-                recordedArtist!,
-                state.NeteaseTrackArtist!);
-
-        if (!titleMismatch
-            && !artistMismatch)
-        {
-            return null;
-        }
-
-        return new TrackSyncWarning(
+        return DetectMetadataWarning(
             entry.SourcePath,
-            recordedTitle,
+            entry.Metadata.Title,
+            entry.Metadata.AlbumArtist ?? entry.Metadata.Artist,
             state.NeteaseTrackName,
-            recordedArtist,
-            state.NeteaseTrackArtist,
-            titleMismatch,
-            artistMismatch);
+            state.NeteaseTrackArtist);
     }
+
+    /// <summary>
+    /// Shared metadata review rule, used by the original NetEase warning
+    /// path and the additional QQ/KuGou/Migu adapters. Normalize Unicode,
+    /// traditional/simplified Chinese and multi-artist credit subsets once.
+    /// The caller separately enforces its provider's confirmation flag.
+    /// </summary>
+    public static TrackSyncWarning? DetectMetadataWarning(
+        string sourcePath, string? recordedTitle, string? recordedArtist,
+        string? matchedTitle, string? matchedArtist)
+    {
+        bool titleMismatch = HasComparableValue(recordedTitle)
+            && HasComparableValue(matchedTitle)
+            && !MetadataValuesEqual(recordedTitle!, matchedTitle!);
+
+        bool artistMismatch = HasComparableValue(recordedArtist)
+            && HasComparableValue(matchedArtist)
+            && !ArtistsCompatible(recordedArtist!, matchedArtist!);
+
+        return titleMismatch || artistMismatch
+            ? new TrackSyncWarning(sourcePath, recordedTitle, matchedTitle,
+                recordedArtist, matchedArtist, titleMismatch, artistMismatch)
+            : null;
+    }
+
+    public static bool MetadataValuesEquivalent(string? left, string? right) =>
+        HasComparableValue(left) && HasComparableValue(right)
+        && MetadataValuesEqual(left!, right!);
 
     private static bool HasComparableValue(
         string? value) =>
@@ -1117,9 +1180,15 @@ public sealed class SyncExecutor
         StateDocument state)
     {
         FileInfo source = new(entry.SourcePath);
-        TryGetState(state, entry.SourcePath, out TrackState? previous);
+        state.Tracks.TryGetValue(entry.SourcePath, out TrackState? previous);
 
+        entry.ObservedAudio?.CheckSource(source);
         ulong quickHash = QuickFileHash.Compute(entry.SourcePath);
+        if (entry.ObservedAudio is not null
+            && previous is { QuickHash: not 0 }
+            && StateStore.IsSourceStatUnchanged(previous, source)
+            && (entry.ChangedSourceHash ?? previous.QuickHash) != quickHash)
+            throw new IOException($"Source content changed after scanning: {entry.SourcePath}");
         bool sourceUnchanged =
             previous is not null
             && StateStore.IsSourceVersionUnchanged(
@@ -1201,7 +1270,7 @@ public sealed class SyncExecutor
             LyricsCheckedAt = canReuseEnrichment
                 ? previous?.LyricsCheckedAt
                 : null,
-            LyricsFingerprint = sameDestination
+            LyricsFingerprint = canReuseEnrichment
                 ? previous?.LyricsFingerprint
                 : null,
             MetadataCaptured = true,
@@ -1215,64 +1284,6 @@ public sealed class SyncExecutor
             HasEmbeddedArt = metadata.HasEmbeddedArt,
             ProcessedAt = DateTimeOffset.UtcNow,
         };
-    }
-
-    private static string GetPreviousValidRecipe(
-        StateDocument originalState,
-        PlanEntry entry)
-    {
-        if (!TryGetState(
-                originalState,
-                entry.SourcePath,
-                out TrackState? previous)
-            || previous is null
-            || entry.NeedsAudioCopy)
-        {
-            return string.Empty;
-        }
-
-        FileInfo source = new(entry.SourcePath);
-        ulong quickHash = QuickFileHash.Compute(entry.SourcePath);
-        if (!StateStore.IsSourceVersionUnchanged(
-                previous,
-                source,
-                quickHash)
-            || previous.DestinationPath is null
-            || entry.DestinationPath is null
-            || !PathsEqual(
-                previous.DestinationPath,
-                entry.DestinationPath))
-        {
-            return string.Empty;
-        }
-
-        return previous.RecipeVersion;
-    }
-
-    private static bool TryGetState(
-        StateDocument state,
-        string sourcePath,
-        out TrackState? trackState)
-    {
-        if (state.Tracks.TryGetValue(sourcePath, out trackState))
-        {
-            return true;
-        }
-
-        foreach ((string key, TrackState value) in state.Tracks)
-        {
-            if (string.Equals(
-                    key,
-                    sourcePath,
-                    StringComparison.OrdinalIgnoreCase))
-            {
-                trackState = value;
-                return true;
-            }
-        }
-
-        trackState = null;
-        return false;
     }
 
     private static TrackState CaptureDestinationVersion(

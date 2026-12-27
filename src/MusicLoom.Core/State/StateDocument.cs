@@ -22,7 +22,29 @@ public sealed record StateDocument
 {
     public int SchemaVersion { get; init; } = 1;
     public string RecipeVersion { get; init; } = SyncRecipe.CurrentVersion;
-    public Dictionary<string, TrackState> Tracks { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    // JSON deserialization otherwise silently replaces the comparer. Always
+    // index paths once, including on a cold scan with many new tracks.
+    public Dictionary<string, TrackState> Tracks
+    {
+        get;
+        init => field = value switch
+        {
+            null => throw new System.Text.Json.JsonException("Missing track index."),
+            _ when value.Comparer == StringComparer.OrdinalIgnoreCase => value,
+            _ => IndexPaths(value),
+        };
+    } = new(StringComparer.OrdinalIgnoreCase);
+
+    private static Dictionary<string, TrackState> IndexPaths(Dictionary<string, TrackState> values)
+    {
+        Dictionary<string, TrackState> index = new(values.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var pair in values)
+        {
+            if (pair.Value is null || !index.TryAdd(pair.Key, pair.Value))
+                throw new System.Text.Json.JsonException("Invalid or duplicate track entry.");
+        }
+        return index;
+    }
 }
 
 public sealed record TrackState
@@ -136,7 +158,10 @@ public static class SyncRecipe
             LyricsStorageModes.Normalize(
                 settings.Organizer.Lyrics.StorageMode);
 
+        // Leave existing default-off recipes byte-for-byte compatible.
+        string romanization = lyricsEnabled && settings.Organizer.Lyrics.IncludeRomanization
+            ? ";romanization=1" : string.Empty;
         return FormattableString.Invariant(
-            $"{CurrentVersion};lyrics={(lyricsEnabled ? 1 : 0)};override={(overrideExisting ? 1 : 0)};storage={storage}");
+            $"{CurrentVersion};lyrics={(lyricsEnabled ? 1 : 0)};override={(overrideExisting ? 1 : 0)};storage={storage}{romanization}");
     }
 }

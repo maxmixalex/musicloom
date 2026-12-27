@@ -282,22 +282,18 @@ internal static class LibraryDatabase
 
         try
         {
-            await using (SqliteCommand clear =
-                connection.CreateCommand())
-            {
-                clear.Transaction = transaction;
-                clear.CommandText =
-                    "DELETE FROM tracks;";
-                await clear.ExecuteNonQueryAsync(
-                    cancellationToken);
-            }
+            // Read under the same transaction as the writes. This also handles
+            // changes made by another window or a cancelled previous save.
+            var existing = new Dictionary<string, PlanEntry>(StringComparer.Ordinal);
+            await ReadEntriesAsync(connection, transaction, row => existing.Add(row.SourcePath, row),
+                cancellationToken);
 
             await using SqliteCommand insert =
                 connection.CreateCommand();
             insert.Transaction = transaction;
             insert.CommandText =
                 """
-                INSERT INTO tracks (
+                INSERT OR REPLACE INTO tracks (
                     source_path,
                     destination_path,
                     status,
@@ -363,11 +359,24 @@ internal static class LibraryDatabase
                     "$needsAudioCopy",
                     SqliteType.Integer);
 
+            // REPLACE must not silently collapse duplicate rows in a bad plan.
+            HashSet<string> seen = new(plan.Entries.Count, StringComparer.Ordinal);
+            TrackMetadata empty = new(null, null, null, false);
             foreach (PlanEntry entry
                 in plan.Entries)
             {
                 cancellationToken
                     .ThrowIfCancellationRequested();
+                if (!seen.Add(entry.SourcePath))
+                    throw new InvalidDataException($"Duplicate snapshot source: {entry.SourcePath}");
+
+                if (existing.Remove(entry.SourcePath, out PlanEntry? prior)
+                    && prior.DestinationPath == entry.DestinationPath
+                    && prior.Status == entry.Status
+                    && prior.Detail == entry.Detail
+                    && prior.NeedsAudioCopy == entry.NeedsAudioCopy
+                    && prior.Metadata == (entry.Metadata ?? empty))
+                    continue;
 
                 sourceParameter.Value =
                     entry.SourcePath;
@@ -395,6 +404,20 @@ internal static class LibraryDatabase
 
                 await insert.ExecuteNonQueryAsync(
                     cancellationToken);
+            }
+
+            if (existing.Count != 0)
+            {
+                await using SqliteCommand remove = connection.CreateCommand();
+                remove.Transaction = transaction;
+                remove.CommandText = "DELETE FROM tracks WHERE source_path = $source;";
+                var key = remove.Parameters.Add("$source", SqliteType.Text);
+                foreach (string retired in existing.Keys)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    key.Value = retired;
+                    await remove.ExecuteNonQueryAsync(cancellationToken);
+                }
             }
 
             await SetMetaAsync(
@@ -471,8 +494,18 @@ internal static class LibraryDatabase
             return null;
         }
 
+        List<PlanEntry> entries = [];
+        await ReadEntriesAsync(connection, null, entries.Add, cancellationToken);
+        return new LibraryPlan(entries);
+    }
+
+    private static async Task ReadEntriesAsync(
+        SqliteConnection connection, SqliteTransaction? transaction,
+        Action<PlanEntry> add, CancellationToken cancellationToken)
+    {
         await using SqliteCommand command =
             connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText =
             """
             SELECT
@@ -487,10 +520,7 @@ internal static class LibraryDatabase
                 detail,
                 needs_audio_copy
             FROM tracks
-            ORDER BY source_path COLLATE NOCASE;
-            """;
-
-        List<PlanEntry> entries = [];
+            """ + (transaction is null ? " ORDER BY source_path COLLATE NOCASE;" : ";");
 
         await using SqliteDataReader reader =
             await command.ExecuteReaderAsync(
@@ -534,7 +564,7 @@ internal static class LibraryDatabase
                 reader.GetInt32(7) != 0,
                 title);
 
-            entries.Add(
+            add(
                 new PlanEntry(
                     source,
                     destination,
@@ -545,8 +575,6 @@ internal static class LibraryDatabase
                         8),
                     reader.GetInt32(9) != 0));
         }
-
-        return new LibraryPlan(entries);
     }
 
     public static long GetStorageSizeBytes(
@@ -617,7 +645,7 @@ internal static class LibraryDatabase
             INSERT INTO meta(key, value)
             VALUES ($key, $value)
             ON CONFLICT(key)
-            DO UPDATE SET value = excluded.value;
+            DO UPDATE SET value = excluded.value WHERE meta.value IS NOT excluded.value;
             """;
         command.Parameters.AddWithValue(
             "$key",

@@ -48,6 +48,8 @@ internal static class UserFacingErrors
                 "在线请求失败。请检查网络，受影响的歌曲可稍后重试。",
             InvalidDataException =>
                 "数据无效或格式无法识别。详细原因已记录在诊断日志中。",
+            IOException io when io.Message.Contains(" changed after scanning: ", StringComparison.Ordinal) =>
+                TranslateCoreMessage(io.Message, true),
             IOException =>
                 "文件操作失败，可能由访问权限、锁定或磁盘问题引起。详情见诊断日志。",
             _ => TranslateCoreMessage(exception.Message, true),
@@ -91,11 +93,21 @@ internal static class UserFacingErrors
             return "规范歌词未能写入数据库，请查看诊断日志。";
         }
 
+        const string changed = " changed after scanning: ";
+        int marker = message.IndexOf(changed, StringComparison.Ordinal);
+        if (marker > 0)
+            return $"扫描后文件已发生变化，请重新扫描。{message[(marker + changed.Length)..]}";
+
+        const string conflict = "Multiple tracks would write the same file: ";
+        if (message.StartsWith(conflict, StringComparison.Ordinal))
+            return $"多首歌曲将写入同一文件，已停止同步。{message[conflict.Length..]}";
+
         // Local scan details are status descriptions, not exceptions.
         // They must remain specific and localized rather than degrading
         // into a generic error message in the track-details pane.
         string? translatedPlanDetail = message switch
         {
+            "Source is unavailable." => "源文件已移除或暂时无法访问。",
             "Source file changed." => "源音频文件发生变化。",
             "Destination file changed." => "目标音频文件发生变化。",
             "Destination file is missing." => "目标音频文件不存在。",
