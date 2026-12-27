@@ -15,6 +15,7 @@ List<(string Name, Action Test)> tests =
     ("Output links and stale paths cannot write into source", SyncEdgeCases.Paths),
     ("Duplicate audio and sidecar outputs cannot silently overwrite each other", SyncEdgeCases.Collisions),
     ("Missing sidecars and romanization changes only reschedule lyrics", SyncEdgeCases.Sidecars),
+    ("Same-stamp tag edits and reversions invalidate cached lyrics", SyncEdgeCases.TagEdits),
     ("Relative MusicBee playlists preserve order and duplicates", SyncEdgeCases.Playlists),
     ("SQLite checkpoints only write changed tracks and recover from rollback", SyncEdgeCases.Checkpoints),
     ("A cancelled or temporarily locked source is not treated as valid metadata", SyncEdgeCases.Cancellation),

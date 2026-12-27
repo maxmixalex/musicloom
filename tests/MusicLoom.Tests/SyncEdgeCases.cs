@@ -70,6 +70,47 @@ internal static class SyncEdgeCases
         Check((await library.Scan()).EnrichmentOnlyCount == 1, "Romanization switch was ignored.");
     });
 
+    public static void TagEdits() => Run(async library =>
+    {
+        await library.Seed();
+        DateTime stamp = File.GetLastWriteTimeUtc(library.Track);
+        SqliteLyricsCache cache = new(Path.Combine(library.Root, "lyrics.db"));
+        int reads = 0;
+        LibraryLyricsIndexer indexer = new(cache, path =>
+        {
+            reads++;
+            return "[00:01.000]" + File.ReadAllText(path);
+        });
+
+        async Task Verify(string expected, int expectedReads)
+        {
+            await indexer.RefreshAsync(await library.Scan(), library.State);
+            var row = await cache.GetLibraryAsync(library.Track);
+            Check(row?.Text == "[00:01.000]" + expected, "Stale lyrics after equal-length edit.");
+            Check(reads == expectedReads, "Unexpected number of tag reads.");
+        }
+
+        void Edit(string value)
+        {
+            File.WriteAllText(library.Track, value);
+            File.SetLastWriteTimeUtc(library.Track, stamp);
+        }
+
+        await Verify("original", 1);
+        Edit("replaced");
+        await Verify("replaced", 2);
+        await Verify("replaced", 2);
+        // Confirmation was dismissed. Restore the original bytes before
+        // the next scan, without ever committing the intermediate state.
+        Edit("original");
+        await Verify("original", 3);
+        Edit("replaced");
+        await Verify("replaced", 4);
+        library.State.Tracks[library.Track] = library.State.Tracks[library.Track] with
+            { QuickHash = QuickFileHash.Compute(library.Track) };
+        await Verify("replaced", 4);
+    });
+
     public static void Playlists() => Run(async library =>
     {
         var empty = await library.Scan();

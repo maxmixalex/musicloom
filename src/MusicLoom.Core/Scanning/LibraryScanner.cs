@@ -101,6 +101,7 @@ public sealed class LibraryScanner
 
             bool sourceVersionUnchanged = false;
             bool quickHashNeedsCapture = false;
+            ulong? changedSourceHash = null;
             try
             {
                 if (trackState is not null && StateStore.IsSourceStatUnchanged(trackState, source))
@@ -109,6 +110,7 @@ public sealed class LibraryScanner
                     quickHashNeedsCapture = trackState.QuickHash == 0;
                     sourceVersionUnchanged = StateStore.IsSourceVersionUnchanged(
                         trackState, source, quickHash);
+                    if (!sourceVersionUnchanged) changedSourceHash = quickHash;
                 }
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -379,7 +381,7 @@ public sealed class LibraryScanner
                     status,
                     metadata,
                     detail,
-                    needsAudioCopy));
+                    needsAudioCopy) { ChangedSourceHash = changedSourceHash });
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
@@ -433,7 +435,7 @@ public sealed class LibraryScanner
                     fallbackMetadata,
                     "Metadata could not be read; copying to the destination root. "
                         + exception.Message,
-                    needsAudioCopy));
+                    needsAudioCopy) { ChangedSourceHash = changedSourceHash });
             }
         }
 

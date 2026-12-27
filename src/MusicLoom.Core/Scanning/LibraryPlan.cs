@@ -14,7 +14,12 @@ public sealed record PlanEntry(
     PlanEntryStatus Status,
     TrackMetadata? Metadata = null,
     string? Detail = null,
-    bool NeedsAudioCopy = false);
+    bool NeedsAudioCopy = false)
+{
+    // Only populated when the scanner detects a content change hidden by
+    // an identical size and timestamp. Other caches must see this change too.
+    public ulong? ChangedSourceHash { get; init; }
+}
 
 public sealed record CoverPlanEntry(
     string SourcePath,

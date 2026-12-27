@@ -177,6 +177,16 @@ internal sealed class LibraryLyricsIndexer
         // Refresh only legacy WAV signatures that predate RIFF ID3 fallback.
         if (IsWave(entry.SourcePath)) signature += "|wav-id3-v1";
 
+        // Most files can keep their original signature. For a tag editor
+        // that preserves timestamps, reuse the scanner's probe. Retain it
+        // after sync and detect a reversion after cancelled confirmation.
+        ulong? probe = entry.ChangedSourceHash;
+        if (probe is null && track is not null
+            && current?.SourceSignature.StartsWith("probe:", StringComparison.Ordinal) == true
+            && StateStore.IsSourceStatUnchanged(track, source))
+            probe = track.QuickHash;
+        if (probe.HasValue) signature = $"probe:{probe.Value:x16}|{signature}";
+
         // Recover the user's prior manual confirmation when upgrading
         // from builds that had no explicit lyric-provenance mode. Ordinary
         // automatic matches still follow local-first precedence.
